@@ -44,6 +44,13 @@ class ViewController: UIViewController {
     private var longPressFired = false
     private var longPressTimer: Timer?
 
+    // MARK: - 设备选择
+    private var deviceButton: UIButton!
+    private var devicePanel: UIView!
+    private var deviceTable: UITableView!
+    private var showAllSwitch: UISwitch!
+    private var deviceList: [DiscoveredDevice] = []
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = bg
@@ -60,6 +67,12 @@ class ViewController: UIViewController {
         ble.onDeviceName = { [weak self] name in
             DispatchQueue.main.async { self?.deviceLabel.text = "目标：" + name }
         }
+        ble.onDevicesChanged = { [weak self] list in
+            DispatchQueue.main.async {
+                self?.deviceList = list
+                self?.deviceTable?.reloadData()
+            }
+        }
         ble.onScreenInfo = { [weak self] orientation, w, h in
             DispatchQueue.main.async {
                 guard let self = self, w > 0, h > 0 else { return }
@@ -75,10 +88,29 @@ class ViewController: UIViewController {
 
     // MARK: - 搭建界面
     private func setupUI() {
+        // 右上角「选择设备」按钮
+        deviceButton = UIButton(type: .system)
+        deviceButton.setTitle("选择设备", for: .normal)
+        deviceButton.setTitleColor(theme, for: .normal)
+        deviceButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        deviceButton.layer.borderWidth = 1
+        deviceButton.layer.borderColor = theme.cgColor
+        deviceButton.layer.cornerRadius = 6
+        deviceButton.translatesAutoresizingMaskIntoConstraints = false
+        deviceButton.addTarget(self, action: #selector(openDevicePanel), for: .touchUpInside)
+        view.addSubview(deviceButton)
+        NSLayoutConstraint.activate([
+            deviceButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            deviceButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
+            deviceButton.widthAnchor.constraint(equalToConstant: 76),
+            deviceButton.heightAnchor.constraint(equalToConstant: 28)
+        ])
+
         // 顶部状态/设备
         statusLabel.text = "● 初始化…"
         statusLabel.textColor = theme
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        statusLabel.numberOfLines = 2
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusLabel)
 
@@ -91,7 +123,7 @@ class ViewController: UIViewController {
         NSLayoutConstraint.activate([
             statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
             statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            statusLabel.trailingAnchor.constraint(equalTo: deviceButton.leadingAnchor, constant: -8),
             deviceLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
             deviceLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             deviceLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16)
@@ -204,7 +236,120 @@ class ViewController: UIViewController {
         }
         NSLayoutConstraint.activate([morePanel.widthAnchor.constraint(equalToConstant: 120)])
 
+        setupDevicePanel()
         applyLayout()
+    }
+
+    // MARK: - 设备选择面板
+    private func setupDevicePanel() {
+        devicePanel = UIView()
+        devicePanel.backgroundColor = UIColor(red: 0.02, green: 0.05, blue: 0.10, alpha: 0.97)
+        devicePanel.layer.borderColor = theme.cgColor
+        devicePanel.layer.borderWidth = 1.5
+        devicePanel.layer.cornerRadius = 12
+        devicePanel.isHidden = true
+        devicePanel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(devicePanel)
+
+        let title = UILabel()
+        title.text = "选择要连接的设备"
+        title.textColor = theme
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.translatesAutoresizingMaskIntoConstraints = false
+        devicePanel.addSubview(title)
+
+        let close = UIButton(type: .system)
+        close.setTitle("关闭", for: .normal)
+        close.setTitleColor(theme, for: .normal)
+        close.titleLabel?.font = .systemFont(ofSize: 13)
+        close.translatesAutoresizingMaskIntoConstraints = false
+        close.addTarget(self, action: #selector(closeDevicePanel), for: .touchUpInside)
+        devicePanel.addSubview(close)
+
+        let refresh = UIButton(type: .system)
+        refresh.setTitle("重新扫描", for: .normal)
+        refresh.setTitleColor(theme, for: .normal)
+        refresh.titleLabel?.font = .systemFont(ofSize: 13)
+        refresh.translatesAutoresizingMaskIntoConstraints = false
+        refresh.addTarget(self, action: #selector(refreshDevices), for: .touchUpInside)
+        devicePanel.addSubview(refresh)
+
+        let allLabel = UILabel()
+        allLabel.text = "显示全部 BLE 设备"
+        allLabel.textColor = .lightGray
+        allLabel.font = .systemFont(ofSize: 12)
+        allLabel.translatesAutoresizingMaskIntoConstraints = false
+        devicePanel.addSubview(allLabel)
+
+        showAllSwitch = UISwitch()
+        showAllSwitch.isOn = false
+        showAllSwitch.onTintColor = theme
+        showAllSwitch.translatesAutoresizingMaskIntoConstraints = false
+        showAllSwitch.addTarget(self, action: #selector(showAllChanged), for: .valueChanged)
+        devicePanel.addSubview(showAllSwitch)
+
+        deviceTable = UITableView()
+        deviceTable.backgroundColor = .clear
+        deviceTable.separatorColor = theme.withAlphaComponent(0.25)
+        deviceTable.dataSource = self
+        deviceTable.delegate = self
+        deviceTable.translatesAutoresizingMaskIntoConstraints = false
+        devicePanel.addSubview(deviceTable)
+
+        let empty = UILabel()
+        empty.text = "尚未发现设备，点「重新扫描」"
+        empty.textColor = .lightGray
+        empty.font = .systemFont(ofSize: 12)
+        empty.textAlignment = .center
+        empty.tag = 999
+        empty.translatesAutoresizingMaskIntoConstraints = false
+        devicePanel.addSubview(empty)
+
+        NSLayoutConstraint.activate([
+            devicePanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            devicePanel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            devicePanel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 44),
+            devicePanel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -60),
+
+            title.topAnchor.constraint(equalTo: devicePanel.topAnchor, constant: 12),
+            title.leadingAnchor.constraint(equalTo: devicePanel.leadingAnchor, constant: 14),
+            close.topAnchor.constraint(equalTo: devicePanel.topAnchor, constant: 8),
+            close.trailingAnchor.constraint(equalTo: devicePanel.trailingAnchor, constant: -14),
+
+            refresh.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 10),
+            refresh.leadingAnchor.constraint(equalTo: devicePanel.leadingAnchor, constant: 14),
+            allLabel.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
+            allLabel.leadingAnchor.constraint(equalTo: refresh.trailingAnchor, constant: 14),
+            showAllSwitch.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
+            showAllSwitch.leadingAnchor.constraint(equalTo: allLabel.trailingAnchor, constant: 8),
+
+            deviceTable.topAnchor.constraint(equalTo: refresh.bottomAnchor, constant: 12),
+            deviceTable.leadingAnchor.constraint(equalTo: devicePanel.leadingAnchor, constant: 8),
+            deviceTable.trailingAnchor.constraint(equalTo: devicePanel.trailingAnchor, constant: -8),
+            deviceTable.bottomAnchor.constraint(equalTo: devicePanel.bottomAnchor, constant: -10),
+
+            empty.centerXAnchor.constraint(equalTo: deviceTable.centerXAnchor),
+            empty.centerYAnchor.constraint(equalTo: deviceTable.centerYAnchor)
+        ])
+    }
+
+    @objc private func openDevicePanel() {
+        devicePanel.isHidden = false
+        view.bringSubviewToFront(devicePanel)
+        ble.rescan()
+    }
+
+    @objc private func closeDevicePanel() {
+        devicePanel.isHidden = true
+    }
+
+    @objc private func refreshDevices() {
+        ble.rescan()
+    }
+
+    @objc private func showAllChanged() {
+        ble.filterByService = !showAllSwitch.isOn
+        ble.rescan()
     }
 
     private func makeButton(icon: String, title: String, action: UInt8) -> UIButton {
@@ -455,4 +600,33 @@ class ViewController: UIViewController {
     /// App 支持横竖屏（跟随系统旋转）
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .all }
     override var shouldAutorotate: Bool { true }
+}
+
+// MARK: - 设备列表
+extension ViewController: UITableViewDataSource, UITableViewDelegate {
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        devicePanel.viewWithTag(999)?.isHidden = !deviceList.isEmpty
+        return deviceList.count
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "dev")
+            ?? UITableViewCell(style: .subtitle, reuseIdentifier: "dev")
+        let d = deviceList[indexPath.row]
+        cell.textLabel?.text = d.name + (d.hasTargetService ? "   ✓ FFE0" : "")
+        cell.textLabel?.textColor = .white
+        cell.textLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        cell.detailTextLabel?.text = "信号 \(d.rssi) dBm · \(d.peripheral.identifier.uuidString.prefix(8))"
+        cell.detailTextLabel?.textColor = .lightGray
+        cell.detailTextLabel?.font = .systemFont(ofSize: 11)
+        cell.backgroundColor = .clear
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        let d = deviceList[indexPath.row]
+        devicePanel.isHidden = true
+        ble.connect(to: d)
+    }
 }

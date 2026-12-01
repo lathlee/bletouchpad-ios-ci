@@ -1,0 +1,10 @@
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+build/
+*.ipa
+*.app
+ci-logs/
+__pycache__/
+*.pyc
+.DS_Store

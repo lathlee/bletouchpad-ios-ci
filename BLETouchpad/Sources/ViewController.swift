@@ -1,40 +1,46 @@
 import UIKit
 
-/// iPhone 端：远程触控板（盲操作）。
-/// - 触控框按目标设备宽高比自动绘制，框内触摸才生效
-/// - 目标横屏：按钮竖排在左、触控框在右；目标竖屏：触控框在上、按钮横排在下
-/// - 收到安卓上报的方向/分辨率后自动切换布局
+/// iPhone 端：远程触控板（盲操作）。固定横屏，左侧按钮列 + 右侧触控框。
+/// 触控框用 frame 手动按目标屏幕比例居中，避免 Auto Layout 比例约束互相冲突。
 class ViewController: UIViewController {
 
     // MARK: - 动作码（与安卓端一致）
-    private let ACT_MOVE: UInt8      = 0
-    private let ACT_CLICK: UInt8     = 1
-    private let ACT_LONGPRESS: UInt8 = 2
-    private let ACT_SWIPE: UInt8     = 3
-    private let ACT_BACK: UInt8      = 4
-    private let ACT_HOME: UInt8      = 5
-    private let ACT_RECENTS: UInt8   = 6
-    private let ACT_SCREEN_OFF: UInt8 = 7   // 熄屏
-    private let ACT_SCREEN_ON: UInt8  = 8   // 亮屏
-    private let ACT_VOL_UP: UInt8     = 9   // 音量+
-    private let ACT_VOL_DOWN: UInt8   = 10  // 音量-
+    private let ACT_MOVE: UInt8       = 0
+    private let ACT_CLICK: UInt8      = 1
+    private let ACT_LONGPRESS: UInt8  = 2
+    private let ACT_SWIPE: UInt8      = 3
+    private let ACT_BACK: UInt8       = 4
+    private let ACT_HOME: UInt8       = 5
+    private let ACT_RECENTS: UInt8    = 6
+    private let ACT_SCREEN_OFF: UInt8 = 7
+    private let ACT_SCREEN_ON: UInt8  = 8
+    private let ACT_VOL_UP: UInt8     = 9
+    private let ACT_VOL_DOWN: UInt8   = 10
 
-    // 主题蓝
-    private let theme = UIColor(red: 0.31, green: 0.69, blue: 1.0, alpha: 1.0) // #4FB0FF
-    private let bg = UIColor(red: 0.03, green: 0.06, blue: 0.12, alpha: 1.0)   // #08101F
+    // 主题
+    private let theme = UIColor(red: 0.31, green: 0.69, blue: 1.0, alpha: 1.0)
+    private let bg = UIColor(red: 0.03, green: 0.06, blue: 0.12, alpha: 1.0)
 
     // MARK: - UI
     private let statusLabel = UILabel()
     private let deviceLabel = UILabel()
-    private let padContainer = UIView()   // 触控框占位（负责按比例布局）
-    private let pad = UIView()            // 实际触控框（蓝色边框）
+    private let deviceButton = UIButton(type: .system)
+    private let buttonStack = UIStackView()
+    private let morePanel = UIView()
+    private let padContainer = UIView()
+    private let pad = UIView()
     private let padHint = UILabel()
     private let ratioTag = UILabel()
     private let cursorView = UIView()
-    private let buttonStack = UIStackView()  // 左竖排 / 下横排
-    private var morePanel: UIView!
+
+    /// 目标屏幕宽高比
     private var padRatio: CGFloat = 16.0 / 9.0
-    private var isLandscapeTarget = true
+
+    // MARK: - 设备选择面板
+    private var devicePanel: UIView!
+    private var deviceTable: UITableView!
+    private var showAllSwitch: UISwitch!
+    private var deviceList: [DiscoveredDevice] = []
 
     private let ble = BLEManager.shared
 
@@ -44,22 +50,39 @@ class ViewController: UIViewController {
     private var longPressFired = false
     private var longPressTimer: Timer?
 
-    // MARK: - 设备选择
-    private var deviceButton: UIButton!
-    private var devicePanel: UIView!
-    private var deviceTable: UITableView!
-    private var showAllSwitch: UISwitch!
-    private var deviceList: [DiscoveredDevice] = []
-
+    // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
+        print("[BLETouchpad] layout=LAYOUT_V13")
         view.backgroundColor = bg
         setupUI()
+        setupDevicePanel()
         bindBLE()
         ble.startScan()
     }
 
-    // MARK: - BLE 回调绑定
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 锁定横屏：Info.plist 只声明横屏，这里再显式请求一次几何更新
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            if let scene = view.window?.windowScene {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape))
+            }
+        }
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+    override var shouldAutorotate: Bool { true }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // 只按当前容器尺寸算触控框 frame，不拆建任何约束
+        layoutPad()
+    }
+
+    // MARK: - BLE 回调
     private func bindBLE() {
         ble.onStateChanged = { [weak self] text in
             DispatchQueue.main.async { self?.statusLabel.text = "● " + text }
@@ -76,41 +99,21 @@ class ViewController: UIViewController {
         ble.onScreenInfo = { [weak self] orientation, w, h in
             DispatchQueue.main.async {
                 guard let self = self, w > 0, h > 0 else { return }
-                self.isLandscapeTarget = (orientation == 1)
                 self.padRatio = CGFloat(w) / CGFloat(h)
-                self.ratioTag.text = String(format: "%d:%d", w, h)
+                self.ratioTag.text = String(format: "%d×%d", w, h)
                 self.deviceLabel.text = String(format: "目标：%d×%d %@", w, h,
                                                orientation == 1 ? "横屏" : "竖屏")
-                self.applyLayout()
+                self.layoutPad()
             }
         }
     }
 
-    // MARK: - 搭建界面
+    // MARK: - 搭建界面（固定横屏布局）
     private func setupUI() {
-        // 右上角「选择设备」按钮
-        deviceButton = UIButton(type: .system)
-        deviceButton.setTitle("选择设备", for: .normal)
-        deviceButton.setTitleColor(theme, for: .normal)
-        deviceButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
-        deviceButton.layer.borderWidth = 1
-        deviceButton.layer.borderColor = theme.cgColor
-        deviceButton.layer.cornerRadius = 6
-        deviceButton.translatesAutoresizingMaskIntoConstraints = false
-        deviceButton.addTarget(self, action: #selector(openDevicePanel), for: .touchUpInside)
-        view.addSubview(deviceButton)
-        NSLayoutConstraint.activate([
-            deviceButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            deviceButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-            deviceButton.widthAnchor.constraint(equalToConstant: 76),
-            deviceButton.heightAnchor.constraint(equalToConstant: 28)
-        ])
-
-        // 顶部状态/设备
+        // ---- 顶部：状态 / 目标 / 选择设备 ----
         statusLabel.text = "● 初始化…"
         statusLabel.textColor = theme
-        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        statusLabel.numberOfLines = 2
+        statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusLabel)
 
@@ -120,56 +123,95 @@ class ViewController: UIViewController {
         deviceLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(deviceLabel)
 
+        deviceButton.setTitle("选择设备", for: .normal)
+        deviceButton.setTitleColor(theme, for: .normal)
+        deviceButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+        deviceButton.layer.borderWidth = 1
+        deviceButton.layer.borderColor = theme.cgColor
+        deviceButton.layer.cornerRadius = 7
+        deviceButton.translatesAutoresizingMaskIntoConstraints = false
+        deviceButton.addTarget(self, action: #selector(openDevicePanel), for: .touchUpInside)
+        view.addSubview(deviceButton)
+
         NSLayoutConstraint.activate([
-            statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            statusLabel.trailingAnchor.constraint(equalTo: deviceButton.leadingAnchor, constant: -8),
+            statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            statusLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: deviceButton.leadingAnchor, constant: -12),
             deviceLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
-            deviceLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            deviceLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16)
+            deviceLabel.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
+            deviceLabel.trailingAnchor.constraint(lessThanOrEqualTo: deviceButton.leadingAnchor, constant: -12),
+            deviceButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            deviceButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            deviceButton.widthAnchor.constraint(equalToConstant: 88),
+            deviceButton.heightAnchor.constraint(equalToConstant: 32)
         ])
 
-        // 触控框容器
+        // ---- 左侧按钮列 ----
+        buttonStack.axis = .vertical
+        buttonStack.distribution = .fillEqually
+        buttonStack.spacing = 10
+        buttonStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(buttonStack)
+
+        let items: [(String, String, UInt8)] = [
+            ("↩", "返回", ACT_BACK),
+            ("⌂", "主页", ACT_HOME),
+            ("▤", "多任务", ACT_RECENTS),
+            ("⋯", "更多", 255)
+        ]
+        for (icon, title, action) in items {
+            buttonStack.addArrangedSubview(makeButton(icon: icon, title: title, action: action))
+        }
+
+        // ---- 右侧触控框容器 ----
         padContainer.backgroundColor = .clear
         padContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(padContainer)
 
-        // 触控框：蓝粗边 + 淡蓝填充 + 四角标记
+        NSLayoutConstraint.activate([
+            buttonStack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            buttonStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 62),
+            buttonStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
+            buttonStack.widthAnchor.constraint(equalToConstant: 62),
+
+            padContainer.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 14),
+            padContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            padContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 62),
+            padContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16)
+        ])
+
+        // ---- 触控框：frame 手动布局 ----
         pad.layer.borderWidth = 3
         pad.layer.borderColor = theme.cgColor
-        pad.layer.cornerRadius = 8
+        pad.layer.cornerRadius = 10
         pad.backgroundColor = theme.withAlphaComponent(0.08)
         pad.clipsToBounds = false
-        pad.translatesAutoresizingMaskIntoConstraints = false
         padContainer.addSubview(pad)
-        addCornerMarks(to: pad)
 
         padHint.text = "在框内点触 / 滑动"
         padHint.textColor = .lightGray
-        padHint.font = .systemFont(ofSize: 12)
+        padHint.font = .systemFont(ofSize: 14)
         padHint.textAlignment = .center
         padHint.translatesAutoresizingMaskIntoConstraints = false
         pad.addSubview(padHint)
 
         ratioTag.text = "16:9"
         ratioTag.textColor = theme
-        ratioTag.font = .systemFont(ofSize: 10, weight: .medium)
-        ratioTag.backgroundColor = bg.withAlphaComponent(0.85)
+        ratioTag.font = .systemFont(ofSize: 11, weight: .medium)
+        ratioTag.backgroundColor = bg.withAlphaComponent(0.9)
         ratioTag.textAlignment = .center
         ratioTag.layer.cornerRadius = 4
+        ratioTag.clipsToBounds = true
         ratioTag.translatesAutoresizingMaskIntoConstraints = false
         pad.addSubview(ratioTag)
 
         NSLayoutConstraint.activate([
             padHint.centerXAnchor.constraint(equalTo: pad.centerXAnchor),
             padHint.centerYAnchor.constraint(equalTo: pad.centerYAnchor),
-            ratioTag.trailingAnchor.constraint(equalTo: pad.trailingAnchor, constant: -6),
-            ratioTag.bottomAnchor.constraint(equalTo: pad.bottomAnchor, constant: -5),
-            ratioTag.widthAnchor.constraint(equalToConstant: 46),
-            ratioTag.heightAnchor.constraint(equalToConstant: 18)
+            ratioTag.trailingAnchor.constraint(equalTo: pad.trailingAnchor, constant: -10),
+            ratioTag.bottomAnchor.constraint(equalTo: pad.bottomAnchor, constant: -10)
         ])
 
-        // 虚拟指针（圆圈）
         cursorView.frame = CGRect(x: 0, y: 0, width: 26, height: 26)
         cursorView.layer.cornerRadius = 13
         cursorView.layer.borderWidth = 2
@@ -179,26 +221,7 @@ class ViewController: UIViewController {
         cursorView.alpha = 0
         pad.addSubview(cursorView)
 
-        // 按钮栏
-        buttonStack.axis = .vertical
-        buttonStack.distribution = .fillEqually
-        buttonStack.spacing = 9
-        buttonStack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(buttonStack)
-
-        let items: [(String, String, UInt8)] = [
-            ("↩", "返回", ACT_BACK),
-            ("⌂", "主页", ACT_HOME),
-            ("▤", "多任务", ACT_RECENTS),
-            ("⋯", "更多", 255)  // 255 = 弹出更多面板
-        ]
-        for (icon, title, action) in items {
-            let b = makeButton(icon: icon, title: title, action: action)
-            buttonStack.addArrangedSubview(b)
-        }
-
-        // 更多面板
-        morePanel = UIView()
+        // ---- 更多面板 ----
         morePanel.backgroundColor = UIColor(red: 0.05, green: 0.11, blue: 0.20, alpha: 1)
         morePanel.layer.borderWidth = 1
         morePanel.layer.borderColor = theme.cgColor
@@ -227,17 +250,21 @@ class ViewController: UIViewController {
                 b.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
                 b.heightAnchor.constraint(equalToConstant: 34),
                 b.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor,
-                                       constant: prev == nil ? 6 : 0)
+                                       constant: prev == nil ? 6 : 2)
             ])
             prev = b
         }
         if let last = prev {
-            NSLayoutConstraint.activate([last.bottomAnchor.constraint(equalTo: morePanel.bottomAnchor, constant: -6)])
+            NSLayoutConstraint.activate([
+                last.bottomAnchor.constraint(equalTo: morePanel.bottomAnchor, constant: -6)
+            ])
         }
-        NSLayoutConstraint.activate([morePanel.widthAnchor.constraint(equalToConstant: 120)])
-
-        setupDevicePanel()
-        applyLayout()
+        NSLayoutConstraint.activate([
+            morePanel.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 8),
+            morePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
+            morePanel.widthAnchor.constraint(equalToConstant: 130),
+            morePanel.heightAnchor.constraint(equalToConstant: 154)
+        ])
     }
 
     // MARK: - 设备选择面板
@@ -306,10 +333,10 @@ class ViewController: UIViewController {
         devicePanel.addSubview(empty)
 
         NSLayoutConstraint.activate([
-            devicePanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            devicePanel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            devicePanel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 44),
-            devicePanel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -60),
+            devicePanel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 40),
+            devicePanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -40),
+            devicePanel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            devicePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
 
             title.topAnchor.constraint(equalTo: devicePanel.topAnchor, constant: 12),
             title.leadingAnchor.constraint(equalTo: devicePanel.leadingAnchor, constant: 14),
@@ -319,7 +346,7 @@ class ViewController: UIViewController {
             refresh.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 10),
             refresh.leadingAnchor.constraint(equalTo: devicePanel.leadingAnchor, constant: 14),
             allLabel.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
-            allLabel.leadingAnchor.constraint(equalTo: refresh.trailingAnchor, constant: 14),
+            allLabel.leadingAnchor.constraint(equalTo: refresh.trailingAnchor, constant: 16),
             showAllSwitch.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
             showAllSwitch.leadingAnchor.constraint(equalTo: allLabel.trailingAnchor, constant: 8),
 
@@ -352,6 +379,7 @@ class ViewController: UIViewController {
         ble.rescan()
     }
 
+    // MARK: - 按钮
     private func makeButton(icon: String, title: String, action: UInt8) -> UIButton {
         let b = UIButton(type: .system)
         b.backgroundColor = theme.withAlphaComponent(0.13)
@@ -399,117 +427,25 @@ class ViewController: UIViewController {
         }
     }
 
-    private func addCornerMarks(to v: UIView) {
-        let c: CGFloat = 18, w: CGFloat = 3
-        let positions: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-            (0, 0, w, c), (0, 0, c, w),              // 左上
-            (v.bounds.width, 0, w, c), (v.bounds.width - c, 0, c, w) // 占位，实际用约束
-        ]
-        _ = positions
-        // 用四个小 view + 约束定位角标
-        let marks: [(NSLayoutConstraint.Attribute, NSLayoutConstraint.Attribute, CGFloat, CGFloat)] = [
-            (.left, .top, 0, 0), (.right, .top, 0, 0),
-            (.left, .bottom, 0, 0), (.right, .bottom, 0, 0)
-        ]
-        for (hA, vA, _, _) in marks {
-            let m = UIView()
-            m.backgroundColor = theme
-            m.translatesAutoresizingMaskIntoConstraints = false
-            v.addSubview(m)
-            var hc: NSLayoutConstraint
-            if hA == .left {
-                hc = m.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: -1.5)
-            } else {
-                hc = m.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: 1.5)
-            }
-            var vc: NSLayoutConstraint
-            if vA == .top {
-                vc = m.topAnchor.constraint(equalTo: v.topAnchor, constant: -1.5)
-            } else {
-                vc = m.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: 1.5)
-            }
-            NSLayoutConstraint.activate([
-                hc, vc, m.widthAnchor.constraint(equalToConstant: c),
-                m.heightAnchor.constraint(equalToConstant: w)
-            ])
-            // 横向角标改成长条（旋转 90 度效果：宽18高3）
-            if hA == .left || hA == .right {
-                // 已是宽18高3
-            }
+    // MARK: - 触控框按目标比例居中
+    private func layoutPad() {
+        let box = padContainer.bounds
+        guard box.width > 2, box.height > 2 else { return }
+        let r = max(0.25, min(4.0, padRatio))
+        var w = box.width
+        var h = w / r
+        if h > box.height {
+            h = box.height
+            w = h * r
         }
-        // 竖向角标：宽3高18
-        for m in v.subviews.suffix(4) {
-            m.transform = CGAffineTransform(rotationAngle: .pi / 2)
-        }
-    }
-
-    // MARK: - 布局切换（横屏：按钮左竖排+框右；竖屏：框上+按钮下）
-    private func applyLayout() {
-        // 先清除旧约束
-        NSLayoutConstraint.deactivate(padContainer.constraints)
-        NSLayoutConstraint.deactivate(buttonStack.constraints)
-        NSLayoutConstraint.deactivate(view.constraints.filter {
-            $0.firstItem === padContainer || $0.firstItem === buttonStack ||
-            $0.secondItem === padContainer || $0.secondItem === buttonStack ||
-            $0.firstItem === morePanel || $0.secondItem === morePanel
-        })
-
-        let topGuide = view.safeAreaLayoutGuide
-        if isLandscapeTarget {
-            // 按钮竖排左侧
-            buttonStack.axis = .vertical
-            NSLayoutConstraint.activate([
-                buttonStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-                buttonStack.topAnchor.constraint(equalTo: topGuide.topAnchor, constant: 56),
-                buttonStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -20),
-                buttonStack.widthAnchor.constraint(equalToConstant: 56),
-                padContainer.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 12),
-                padContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-                padContainer.topAnchor.constraint(equalTo: topGuide.topAnchor, constant: 56),
-                padContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -20)
-            ])
-            morePanel.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 8).isActive = true
-            morePanel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -24).isActive = true
-        } else {
-            // 按钮横排下方
-            buttonStack.axis = .horizontal
-            NSLayoutConstraint.activate([
-                buttonStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-                buttonStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-                buttonStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -20),
-                buttonStack.heightAnchor.constraint(equalToConstant: 56),
-                padContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-                padContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-                padContainer.topAnchor.constraint(equalTo: topGuide.topAnchor, constant: 56),
-                padContainer.bottomAnchor.constraint(equalTo: buttonStack.topAnchor, constant: -12)
-            ])
-            morePanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14).isActive = true
-            morePanel.bottomAnchor.constraint(equalTo: buttonStack.topAnchor, constant: -8).isActive = true
-        }
-
-        // 触控框在容器内按目标比例居中
-        NSLayoutConstraint.deactivate(pad.constraints)
-        let w = pad.widthAnchor.constraint(equalTo: padContainer.widthAnchor)
-        let h = pad.heightAnchor.constraint(equalTo: padContainer.heightAnchor)
-        w.priority = .defaultHigh
-        h.priority = .defaultHigh
-        let ratio = pad.widthAnchor.constraint(equalTo: pad.heightAnchor, multiplier: padRatio)
-        NSLayoutConstraint.activate([
-            w, h, ratio,
-            pad.centerXAnchor.constraint(equalTo: padContainer.centerXAnchor),
-            pad.centerYAnchor.constraint(equalTo: padContainer.centerYAnchor)
-        ])
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        // 比例变化时重新计算（容器尺寸确定后）
-        applyLayout()
+        pad.frame = CGRect(x: (box.width - w) / 2,
+                           y: (box.height - h) / 2,
+                           width: w, height: h)
     }
 
     // MARK: - 按钮动作
     @objc private func buttonTapped(_ sender: UIButton) {
-        if sender.tag == 255 {  // 更多
+        if sender.tag == 255 {
             morePanel.isHidden.toggle()
             return
         }
@@ -535,7 +471,7 @@ class ViewController: UIViewController {
         return r.contains(p) ? p : nil
     }
 
-    /// 屏幕坐标 → 目标屏幕归一化坐标（按框比例）
+    /// 屏幕坐标 → 目标屏幕归一化坐标
     private func normalize(_ p: CGPoint) -> (CGFloat, CGFloat) {
         let r = pad.convert(pad.bounds, to: view)
         let nx = (p.x - r.minX) / r.width
@@ -596,10 +532,6 @@ class ViewController: UIViewController {
         let local = pad.convert(p, from: view)
         cursorView.center = local
     }
-
-    /// App 支持横竖屏（跟随系统旋转）
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .all }
-    override var shouldAutorotate: Bool { true }
 }
 
 // MARK: - 设备列表

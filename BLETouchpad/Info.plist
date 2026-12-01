@@ -34,16 +34,17 @@
     <array>
         <string>arm64</string>
     </array>
+    <!-- 声明启动屏，避免 iOS 兼容模式 letterbox 渲染（四周黑边） -->
+    <key>UILaunchScreen</key>
+    <dict/>
+    <!-- 只支持横屏 -->
     <key>UISupportedInterfaceOrientations</key>
     <array>
-        <string>UIInterfaceOrientationPortrait</string>
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>UISupportedInterfaceOrientations~ipad</key>
     <array>
-        <string>UIInterfaceOrientationPortrait</string>
-        <string>UIInterfaceOrientationPortraitUpsideDown</string>
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>

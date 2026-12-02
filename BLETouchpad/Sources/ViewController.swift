@@ -1,14 +1,14 @@
 import UIKit
 
 /// iPhone 端：远程触控板（盲操作）。固定横屏，左侧按钮列 + 右侧触控框。
-/// 触控框用 frame 手动按目标屏幕比例居中，避免 Auto Layout 比例约束互相冲突。
+/// v1.4：触控框只移动光标，不再触发点击/长按/滑动；点触统一由「点击」按钮完成。
 class ViewController: UIViewController {
 
     // MARK: - 动作码（与安卓端一致）
     private let ACT_MOVE: UInt8       = 0
     private let ACT_CLICK: UInt8      = 1
     private let ACT_LONGPRESS: UInt8  = 2
-    private let ACT_SWIPE: UInt8      = 3
+    private let ACT_SWIPE: UInt8      = 3 // 协议保留，触控框不再发送
     private let ACT_BACK: UInt8       = 4
     private let ACT_HOME: UInt8       = 5
     private let ACT_RECENTS: UInt8    = 6
@@ -16,6 +16,9 @@ class ViewController: UIViewController {
     private let ACT_SCREEN_ON: UInt8  = 8
     private let ACT_VOL_UP: UInt8     = 9
     private let ACT_VOL_DOWN: UInt8   = 10
+
+    /// 「点击」按钮专用 tag，避免和系统动作码冲突
+    private let TAP_BUTTON: UInt8 = 254
 
     // 主题
     private let theme = UIColor(red: 0.31, green: 0.69, blue: 1.0, alpha: 1.0)
@@ -26,6 +29,7 @@ class ViewController: UIViewController {
     private let deviceLabel = UILabel()
     private let deviceButton = UIButton(type: .system)
     private let buttonStack = UIStackView()
+    private let tapButton: UIButton = UIButton(type: .system)
     private let morePanel = UIView()
     private let padContainer = UIView()
     private let pad = UIView()
@@ -44,16 +48,14 @@ class ViewController: UIViewController {
 
     private let ble = BLEManager.shared
 
-    // 手势状态
-    private var touchStart: CGPoint = .zero
-    private var touchStartTime: TimeInterval = 0
-    private var longPressFired = false
-    private var longPressTimer: Timer?
+    // 光标状态：点击按钮使用最后一次光标位置
+    private var lastCursor: (x: CGFloat, y: CGFloat) = (x: 0.5, y: 0.5)
+    private var clickLongPressFired = false
 
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=LAYOUT_V13")
+        print("[BLETouchpad] layout=CURSOR_CLICK_V14")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -63,7 +65,6 @@ class ViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        // 锁定横屏：Info.plist 只声明横屏，这里再显式请求一次几何更新
         if #available(iOS 16.0, *) {
             setNeedsUpdateOfSupportedInterfaceOrientations()
             if let scene = view.window?.windowScene {
@@ -78,7 +79,6 @@ class ViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // 只按当前容器尺寸算触控框 frame，不拆建任何约束
         layoutPad()
     }
 
@@ -163,6 +163,9 @@ class ViewController: UIViewController {
             buttonStack.addArrangedSubview(makeButton(icon: icon, title: title, action: action))
         }
 
+        // ---- 「更多」右侧的点击按钮 ----
+        setupTapButton()
+
         // ---- 右侧触控框容器 ----
         padContainer.backgroundColor = .clear
         padContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -174,7 +177,12 @@ class ViewController: UIViewController {
             buttonStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
             buttonStack.widthAnchor.constraint(equalToConstant: 62),
 
-            padContainer.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 14),
+            tapButton.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 8),
+            tapButton.bottomAnchor.constraint(equalTo: buttonStack.bottomAnchor),
+            tapButton.widthAnchor.constraint(equalToConstant: 62),
+            tapButton.heightAnchor.constraint(equalToConstant: 62),
+
+            padContainer.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 14),
             padContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
             padContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 62),
             padContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16)
@@ -188,7 +196,7 @@ class ViewController: UIViewController {
         pad.clipsToBounds = false
         padContainer.addSubview(pad)
 
-        padHint.text = "在框内点触 / 滑动"
+        padHint.text = "框内移动光标 · 点按按钮点击"
         padHint.textColor = .lightGray
         padHint.font = .systemFont(ofSize: 14)
         padHint.textAlignment = .center
@@ -260,11 +268,33 @@ class ViewController: UIViewController {
             ])
         }
         NSLayoutConstraint.activate([
-            morePanel.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 8),
+            morePanel.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 8),
             morePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
             morePanel.widthAnchor.constraint(equalToConstant: 130),
             morePanel.heightAnchor.constraint(equalToConstant: 154)
         ])
+    }
+
+    private func setupTapButton() {
+        let b = makeButton(icon: "◎", title: "点击", action: TAP_BUTTON)
+        b.tag = Int(TAP_BUTTON)
+        b.translatesAutoresizingMaskIntoConstraints = false
+
+        let longPress = UILongPressGestureRecognizer(target: self,
+                                                      action: #selector(clickButtonLongPressed(_:)))
+        longPress.minimumPressDuration = 0.55
+        longPress.cancelsTouchesInView = true
+        b.addGestureRecognizer(longPress)
+
+        tapButton.addSubview(b)
+        tapButton.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            b.leadingAnchor.constraint(equalTo: tapButton.leadingAnchor),
+            b.trailingAnchor.constraint(equalTo: tapButton.trailingAnchor),
+            b.topAnchor.constraint(equalTo: tapButton.topAnchor),
+            b.bottomAnchor.constraint(equalTo: tapButton.bottomAnchor)
+        ])
+        view.addSubview(tapButton)
     }
 
     // MARK: - 设备选择面板
@@ -423,6 +453,7 @@ class ViewController: UIViewController {
         case "⌂": return "house"
         case "▤": return "square.stack"
         case "⋯": return "ellipsis"
+        case "◎": return "hand.tap"
         default: return "circle"
         }
     }
@@ -449,9 +480,41 @@ class ViewController: UIViewController {
             morePanel.isHidden.toggle()
             return
         }
+
         morePanel.isHidden = true
+
+        if sender.tag == Int(TAP_BUTTON) {
+            if clickLongPressFired {
+                clickLongPressFired = false
+                return
+            }
+            sendActionAtCursor(ACT_CLICK)
+            flash(sender)
+            return
+        }
+
         ble.send(action: UInt8(sender.tag), x1: 0, y1: 0, x2: 0, y2: 0)
         flash(sender)
+    }
+
+    @objc private func clickButtonLongPressed(_ gr: UILongPressGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            clickLongPressFired = true
+            sendActionAtCursor(ACT_LONGPRESS)
+            flash(tapButton)
+        case .ended, .cancelled, .failed:
+            NSObject.cancelPreviousPerformRequests(withTarget: self,
+                                                   selector: #selector(resetClickLongPressFlag),
+                                                   object: nil)
+            perform(#selector(resetClickLongPressFlag), with: nil, afterDelay: 0.12)
+        default:
+            break
+        }
+    }
+
+    @objc private func resetClickLongPressFlag() {
+        clickLongPressFired = false
     }
 
     @objc private func moreTapped(_ sender: UIButton) {
@@ -465,7 +528,7 @@ class ViewController: UIViewController {
         UIView.animate(withDuration: 0.18) { v.backgroundColor = c }
     }
 
-    // MARK: - 手势（只在触控框内生效）
+    // MARK: - 触控框：只移动光标
     private func pointInPad(_ p: CGPoint) -> CGPoint? {
         let r = pad.convert(pad.bounds, to: view)
         return r.contains(p) ? p : nil
@@ -479,58 +542,48 @@ class ViewController: UIViewController {
         return (max(0, min(1, nx)), max(0, min(1, ny)))
     }
 
+    private func moveCursor(to p: CGPoint) {
+        cursorView.alpha = 1
+        let local = pad.convert(p, from: view)
+        cursorView.center = local
+        lastCursor = normalize(p)
+    }
+
+    private func sendCursorMove() {
+        ble.send(action: ACT_MOVE,
+                 x1: lastCursor.x, y1: lastCursor.y,
+                 x2: lastCursor.x, y2: lastCursor.y)
+    }
+
+    private func sendActionAtCursor(_ action: UInt8) {
+        ble.send(action: action,
+                 x1: lastCursor.x, y1: lastCursor.y,
+                 x2: lastCursor.x, y2: lastCursor.y)
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let p = touches.first?.location(in: view), pointInPad(p) != nil else { return }
-        touchStart = p
-        touchStartTime = Date().timeIntervalSince1970
-        longPressFired = false
         moveCursor(to: p)
-
-        let (nx, ny) = normalize(p)
-        ble.send(action: ACT_MOVE, x1: nx, y1: ny, x2: nx, y2: ny)
-
-        longPressTimer?.invalidate()
-        longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: false) { [weak self] _ in
-            guard let self = self else { return }
-            self.longPressFired = true
-            let (x, y) = self.normalize(self.touchStart)
-            self.ble.send(action: self.ACT_LONGPRESS, x1: x, y1: y, x2: x, y2: y)
-        }
+        sendCursorMove()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let p = touches.first?.location(in: view), pointInPad(p) != nil else { return }
         moveCursor(to: p)
-        let dist = hypot(p.x - touchStart.x, p.y - touchStart.y)
-        if dist > 12 {
-            longPressTimer?.invalidate()
-            longPressFired = true
-        }
-        let (nx, ny) = normalize(p)
-        ble.send(action: ACT_MOVE, x1: nx, y1: ny, x2: nx, y2: ny)
+        sendCursorMove()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let p = touches.first?.location(in: view) else { return }
-        longPressTimer?.invalidate()
-        let dist = hypot(p.x - touchStart.x, p.y - touchStart.y)
-        let (nx1, ny1) = normalize(touchStart)
-        let (nx2, ny2) = normalize(p)
-        if !longPressFired && dist < 12 {
-            ble.send(action: ACT_CLICK, x1: nx1, y1: ny1, x2: nx1, y2: ny1)
-        } else if dist >= 12 {
-            ble.send(action: ACT_SWIPE, x1: nx1, y1: ny1, x2: nx2, y2: ny2)
+        if pointInPad(p) != nil {
+            moveCursor(to: p)
         }
+        // 只补发最后一次 MOVE，目标端圆点停留在这里；绝不触发 CLICK/LONGPRESS/SWIPE
+        sendCursorMove()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        longPressTimer?.invalidate()
-    }
-
-    private func moveCursor(to p: CGPoint) {
-        cursorView.alpha = 1
-        let local = pad.convert(p, from: view)
-        cursorView.center = local
+        sendCursorMove()
     }
 }
 

@@ -65,7 +65,7 @@ class ViewController: UIViewController {
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=SCROLL_WHEEL_V15")
+        print("[BLETouchpad] layout=SCROLL_AT_CURSOR_V151")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -626,9 +626,14 @@ class ViewController: UIViewController {
     }
 
     private func sendScrollSwipe(up: Bool) {
-        let y1: CGFloat = up ? 0.72 : 0.28
-        let y2: CGFloat = up ? 0.28 : 0.72
-        ble.send(action: ACT_SWIPE, x1: 0.5, y1: y1, x2: 0.5, y2: y2)
+        // 哪里是光标，就在哪里滚：x 固定取当前光标 x，y 围绕当前光标上下取一段
+        let x = lastCursor.x
+        let span: CGFloat = 0.22
+        let upper = min(0.94, lastCursor.y + span)
+        let lower = max(0.06, lastCursor.y - span)
+        let y1 = up ? upper : lower
+        let y2 = up ? lower : upper
+        ble.send(action: ACT_SWIPE, x1: x, y1: y1, x2: x, y2: y2)
     }
 
     @objc private func moreTapped(_ sender: UIButton) {

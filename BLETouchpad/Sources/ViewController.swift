@@ -29,6 +29,9 @@ class ViewController: UIViewController {
     private let deviceLabel = UILabel()
     private let deviceButton = UIButton(type: .system)
     private let buttonStack = UIStackView()
+    private let scrollStrip = UIView()
+    private let scrollTrack = UIView()
+    private let scrollThumb = UIView()
     private let tapButton: UIButton = UIButton(type: .system)
     private let morePanel = UIView()
     private let padContainer = UIView()
@@ -52,10 +55,17 @@ class ViewController: UIViewController {
     private var lastCursor: (x: CGFloat, y: CGFloat) = (x: 0.5, y: 0.5)
     private var clickLongPressFired = false
 
+    // 滚轮条状态
+    private var scrollPanActive = false
+    private var scrollTouchStarted = false
+    private var scrollAccum: CGFloat = 0
+    private var lastScrollY: CGFloat = 0
+    private var lastScrollSendTime: TimeInterval = 0
+
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=CURSOR_CLICK_V14")
+        print("[BLETouchpad] layout=SCROLL_WHEEL_V15")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -163,7 +173,8 @@ class ViewController: UIViewController {
             buttonStack.addArrangedSubview(makeButton(icon: icon, title: title, action: action))
         }
 
-        // ---- 「更多」右侧的点击按钮 ----
+        // ---- 「更多」右侧：上方滚轮条 + 下方点击按钮 ----
+        setupScrollStrip()
         setupTapButton()
 
         // ---- 右侧触控框容器 ----
@@ -177,10 +188,16 @@ class ViewController: UIViewController {
             buttonStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
             buttonStack.widthAnchor.constraint(equalToConstant: 62),
 
-            tapButton.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 8),
+            scrollStrip.leadingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 8),
+            scrollStrip.trailingAnchor.constraint(equalTo: buttonStack.trailingAnchor, constant: 70),
+            scrollStrip.topAnchor.constraint(equalTo: buttonStack.topAnchor),
+            scrollStrip.heightAnchor.constraint(equalTo: buttonStack.arrangedSubviews[0].heightAnchor,
+                                               multiplier: 3, constant: 20),
+
+            tapButton.leadingAnchor.constraint(equalTo: scrollStrip.leadingAnchor),
+            tapButton.trailingAnchor.constraint(equalTo: scrollStrip.trailingAnchor),
+            tapButton.topAnchor.constraint(equalTo: scrollStrip.bottomAnchor, constant: 10),
             tapButton.bottomAnchor.constraint(equalTo: buttonStack.bottomAnchor),
-            tapButton.widthAnchor.constraint(equalToConstant: 62),
-            tapButton.heightAnchor.constraint(equalToConstant: 62),
 
             padContainer.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 14),
             padContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
@@ -273,6 +290,56 @@ class ViewController: UIViewController {
             morePanel.widthAnchor.constraint(equalToConstant: 130),
             morePanel.heightAnchor.constraint(equalToConstant: 154)
         ])
+    }
+
+    private func setupScrollStrip() {
+        scrollStrip.backgroundColor = UIColor(red: 0.05, green: 0.13, blue: 0.22, alpha: 1.0)
+        scrollStrip.layer.borderWidth = 2
+        scrollStrip.layer.borderColor = theme.cgColor
+        scrollStrip.layer.cornerRadius = 14
+        scrollStrip.clipsToBounds = true
+        scrollStrip.isUserInteractionEnabled = true
+        scrollStrip.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollStrip)
+
+        scrollTrack.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
+        scrollTrack.layer.cornerRadius = 6
+        scrollTrack.translatesAutoresizingMaskIntoConstraints = false
+        scrollStrip.addSubview(scrollTrack)
+
+        scrollThumb.backgroundColor = theme
+        scrollThumb.layer.cornerRadius = 10
+        scrollThumb.translatesAutoresizingMaskIntoConstraints = false
+        scrollStrip.addSubview(scrollThumb)
+
+        let label = UILabel()
+        label.text = "滚轮"
+        label.textColor = theme
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textAlignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        scrollStrip.addSubview(label)
+
+        NSLayoutConstraint.activate([
+            scrollTrack.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
+            scrollTrack.topAnchor.constraint(equalTo: scrollStrip.topAnchor, constant: 18),
+            scrollTrack.bottomAnchor.constraint(equalTo: scrollStrip.bottomAnchor, constant: -30),
+            scrollTrack.widthAnchor.constraint(equalToConstant: 12),
+
+            scrollThumb.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
+            scrollThumb.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor, constant: -6),
+            scrollThumb.widthAnchor.constraint(equalToConstant: 20),
+            scrollThumb.heightAnchor.constraint(equalToConstant: 38),
+
+            label.leadingAnchor.constraint(equalTo: scrollStrip.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: scrollStrip.trailingAnchor),
+            label.bottomAnchor.constraint(equalTo: scrollStrip.bottomAnchor, constant: -6)
+        ])
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(scrollStripPanned(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        scrollStrip.addGestureRecognizer(pan)
     }
 
     private func setupTapButton() {
@@ -517,6 +584,53 @@ class ViewController: UIViewController {
         clickLongPressFired = false
     }
 
+    // MARK: - 滚轮条：上下滑动 = 目标页上下滑动
+    @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            scrollPanActive = true
+            lastScrollY = 0
+            scrollAccum = 0
+
+        case .changed:
+            let t = gr.translation(in: scrollStrip)
+            let delta = t.y - lastScrollY
+            lastScrollY = t.y
+            scrollAccum += delta
+            scrollThumb.transform = CGAffineTransform(translationX: 0,
+                                                      y: max(-30, min(30, t.y)))
+
+            let now = Date().timeIntervalSince1970
+            if abs(scrollAccum) >= 36 && now - lastScrollSendTime > 0.32 {
+                sendScrollSwipe(up: scrollAccum < 0)
+                scrollAccum = 0
+                lastScrollSendTime = now
+            }
+
+        case .ended, .cancelled, .failed:
+            let now = Date().timeIntervalSince1970
+            if abs(scrollAccum) >= 18 && now - lastScrollSendTime > 0.15 {
+                sendScrollSwipe(up: scrollAccum < 0)
+                lastScrollSendTime = now
+            }
+            scrollPanActive = false
+            scrollAccum = 0
+            lastScrollY = 0
+            UIView.animate(withDuration: 0.18) {
+                self.scrollThumb.transform = .identity
+            }
+
+        @unknown default:
+            break
+        }
+    }
+
+    private func sendScrollSwipe(up: Bool) {
+        let y1: CGFloat = up ? 0.72 : 0.28
+        let y2: CGFloat = up ? 0.28 : 0.72
+        ble.send(action: ACT_SWIPE, x1: 0.5, y1: y1, x2: 0.5, y2: y2)
+    }
+
     @objc private func moreTapped(_ sender: UIButton) {
         morePanel.isHidden = true
         ble.send(action: UInt8(sender.tag), x1: 0, y1: 0, x2: 0, y2: 0)
@@ -532,6 +646,11 @@ class ViewController: UIViewController {
     private func pointInPad(_ p: CGPoint) -> CGPoint? {
         let r = pad.convert(pad.bounds, to: view)
         return r.contains(p) ? p : nil
+    }
+
+    private func pointInScrollStrip(_ p: CGPoint) -> Bool {
+        let r = scrollStrip.convert(scrollStrip.bounds, to: view)
+        return r.contains(p)
     }
 
     /// 屏幕坐标 → 目标屏幕归一化坐标
@@ -562,27 +681,44 @@ class ViewController: UIViewController {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let p = touches.first?.location(in: view), pointInPad(p) != nil else { return }
+        guard let p = touches.first?.location(in: view) else { return }
+        if scrollTouchStarted || scrollPanActive || pointInScrollStrip(p) {
+            scrollTouchStarted = true
+            return
+        }
+        guard pointInPad(p) != nil else { return }
         moveCursor(to: p)
         sendCursorMove()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let p = touches.first?.location(in: view), pointInPad(p) != nil else { return }
+        guard let p = touches.first?.location(in: view) else { return }
+        if scrollTouchStarted || scrollPanActive { return }
+        guard pointInPad(p) != nil else { return }
         moveCursor(to: p)
         sendCursorMove()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let p = touches.first?.location(in: view) else { return }
+        if scrollTouchStarted || scrollPanActive {
+            scrollTouchStarted = false
+            scrollPanActive = false
+            return
+        }
         if pointInPad(p) != nil {
             moveCursor(to: p)
         }
-        // 只补发最后一次 MOVE，目标端圆点停留在这里；绝不触发 CLICK/LONGPRESS/SWIPE
+        // 只补发最后一次 MOVE，目标端圆点停留在这里；绝不触发 CLICK/LONGPRESS
         sendCursorMove()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if scrollTouchStarted || scrollPanActive {
+            scrollTouchStarted = false
+            scrollPanActive = false
+            return
+        }
         sendCursorMove()
     }
 }

@@ -29,6 +29,9 @@ class ViewController: UIViewController {
     private let deviceLabel = UILabel()
     private let deviceButton = UIButton(type: .system)
     private let buttonStack = UIStackView()
+    private let scrollSpeedLabel = UILabel()
+    private let scrollSpeedValueLabel = UILabel()
+    private let scrollSpeedSlider = UISlider()
     private let scrollStrip = UIView()
     private let scrollTrack = UIView()
     private let scrollThumb = UIView()
@@ -56,16 +59,31 @@ class ViewController: UIViewController {
     private var clickLongPressFired = false
 
     // 滚轮条状态
+    private let scrollSpeedKey = "bletouchpad.scrollSpeed"
     private var scrollPanActive = false
     private var scrollTouchStarted = false
     private var scrollAccum: CGFloat = 0
     private var lastScrollY: CGFloat = 0
     private var lastScrollSendTime: TimeInterval = 0
 
+    private var scrollSpeed: CGFloat {
+        get {
+            let v = UserDefaults.standard.object(forKey: scrollSpeedKey) as? Float ?? 0.5
+            return max(0, min(1, CGFloat(v)))
+        }
+        set {
+            UserDefaults.standard.set(Float(newValue), forKey: scrollSpeedKey)
+        }
+    }
+
+    private var scrollSpan: CGFloat { 0.08 + scrollSpeed * 0.30 }
+    private var scrollThreshold: CGFloat { 48 - scrollSpeed * 24 }
+    private var scrollInterval: TimeInterval { 0.42 - scrollSpeed * 0.20 }
+
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=SCROLL_AT_CURSOR_V151")
+        print("[BLETouchpad] layout=SCROLL_SPEED_V152")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -279,16 +297,43 @@ class ViewController: UIViewController {
             ])
             prev = b
         }
-        if let last = prev {
-            NSLayoutConstraint.activate([
-                last.bottomAnchor.constraint(equalTo: morePanel.bottomAnchor, constant: -6)
-            ])
-        }
+        scrollSpeedLabel.text = "滚轮速度"
+        scrollSpeedLabel.textColor = .lightGray
+        scrollSpeedLabel.font = .systemFont(ofSize: 12)
+        scrollSpeedLabel.translatesAutoresizingMaskIntoConstraints = false
+        morePanel.addSubview(scrollSpeedLabel)
+
+        scrollSpeedValueLabel.textColor = theme
+        scrollSpeedValueLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        scrollSpeedValueLabel.textAlignment = .right
+        scrollSpeedValueLabel.translatesAutoresizingMaskIntoConstraints = false
+        morePanel.addSubview(scrollSpeedValueLabel)
+
+        scrollSpeedSlider.minimumValue = 0
+        scrollSpeedSlider.maximumValue = 1
+        scrollSpeedSlider.value = Float(scrollSpeed)
+        scrollSpeedSlider.tintColor = theme
+        scrollSpeedSlider.translatesAutoresizingMaskIntoConstraints = false
+        scrollSpeedSlider.addTarget(self, action: #selector(scrollSpeedChanged(_:)), for: .valueChanged)
+        morePanel.addSubview(scrollSpeedSlider)
+        updateScrollSpeedLabel()
+
         NSLayoutConstraint.activate([
+            scrollSpeedLabel.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+            scrollSpeedLabel.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor, constant: 10),
+            scrollSpeedValueLabel.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            scrollSpeedValueLabel.centerYAnchor.constraint(equalTo: scrollSpeedLabel.centerYAnchor),
+            scrollSpeedValueLabel.widthAnchor.constraint(equalToConstant: 42),
+
+            scrollSpeedSlider.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+            scrollSpeedSlider.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            scrollSpeedSlider.topAnchor.constraint(equalTo: scrollSpeedLabel.bottomAnchor, constant: 6),
+            scrollSpeedSlider.heightAnchor.constraint(equalToConstant: 24),
+
             morePanel.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 8),
             morePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
-            morePanel.widthAnchor.constraint(equalToConstant: 130),
-            morePanel.heightAnchor.constraint(equalToConstant: 154)
+            morePanel.widthAnchor.constraint(equalToConstant: 150),
+            morePanel.heightAnchor.constraint(equalToConstant: 216)
         ])
     }
 
@@ -584,6 +629,15 @@ class ViewController: UIViewController {
         clickLongPressFired = false
     }
 
+    private func updateScrollSpeedLabel() {
+        scrollSpeedValueLabel.text = String(format: "%.1f×", Double(0.5 + scrollSpeed))
+    }
+
+    @objc private func scrollSpeedChanged(_ slider: UISlider) {
+        scrollSpeed = CGFloat(slider.value)
+        updateScrollSpeedLabel()
+    }
+
     // MARK: - 滚轮条：上下滑动 = 目标页上下滑动
     @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
         switch gr.state {
@@ -601,7 +655,7 @@ class ViewController: UIViewController {
                                                       y: max(-30, min(30, t.y)))
 
             let now = Date().timeIntervalSince1970
-            if abs(scrollAccum) >= 36 && now - lastScrollSendTime > 0.32 {
+            if abs(scrollAccum) >= scrollThreshold && now - lastScrollSendTime > scrollInterval {
                 sendScrollSwipe(up: scrollAccum < 0)
                 scrollAccum = 0
                 lastScrollSendTime = now
@@ -609,7 +663,7 @@ class ViewController: UIViewController {
 
         case .ended, .cancelled, .failed:
             let now = Date().timeIntervalSince1970
-            if abs(scrollAccum) >= 18 && now - lastScrollSendTime > 0.15 {
+            if abs(scrollAccum) >= scrollThreshold * 0.5 && now - lastScrollSendTime > 0.15 {
                 sendScrollSwipe(up: scrollAccum < 0)
                 lastScrollSendTime = now
             }
@@ -628,7 +682,7 @@ class ViewController: UIViewController {
     private func sendScrollSwipe(up: Bool) {
         // 哪里是光标，就在哪里滚：x 固定取当前光标 x，y 围绕当前光标上下取一段
         let x = lastCursor.x
-        let span: CGFloat = 0.22
+        let span = scrollSpan
         let upper = min(0.94, lastCursor.y + span)
         let lower = max(0.06, lastCursor.y - span)
         let y1 = up ? upper : lower

@@ -25,13 +25,16 @@ class ViewController: UIViewController {
     private let bg = UIColor(red: 0.03, green: 0.06, blue: 0.12, alpha: 1.0)
 
     // MARK: - UI
+    private let logoView = UIView()
     private let statusLabel = UILabel()
     private let deviceLabel = UILabel()
     private let deviceButton = UIButton(type: .system)
     private let buttonStack = UIStackView()
     private let scrollSpeedLabel = UILabel()
-    private let scrollSpeedValueLabel = UILabel()
-    private let scrollSpeedSlider = UISlider()
+    private var volumeMinusButton: UIButton!
+    private var volumePlusButton: UIButton!
+    private var speedMinusButton: UIButton!
+    private var speedPlusButton: UIButton!
     private let scrollStrip = UIView()
     private let scrollTrack = UIView()
     private let scrollThumb = UIView()
@@ -57,6 +60,7 @@ class ViewController: UIViewController {
     // 光标状态：点击按钮使用最后一次光标位置
     private var lastCursor: (x: CGFloat, y: CGFloat) = (x: 0.5, y: 0.5)
     private var clickLongPressFired = false
+    private var touchStart: CGPoint = .zero
 
     // 滚轮条状态
     private let scrollSpeedKey = "bletouchpad.scrollSpeed"
@@ -76,14 +80,14 @@ class ViewController: UIViewController {
         }
     }
 
-    private var scrollSpan: CGFloat { 0.08 + scrollSpeed * 0.30 }
+    private var scrollSpan: CGFloat { 0.16 + scrollSpeed * 0.44 }
     private var scrollThreshold: CGFloat { 48 - scrollSpeed * 24 }
     private var scrollInterval: TimeInterval { 0.42 - scrollSpeed * 0.20 }
 
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=SCROLL_SPEED_V152")
+        print("[BLETouchpad] layout=LOGO_TAP_DRAG_V16")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -136,6 +140,33 @@ class ViewController: UIViewController {
         }
     }
 
+    private func setupTopLogo() {
+        logoView.translatesAutoresizingMaskIntoConstraints = false
+        logoView.backgroundColor = theme.withAlphaComponent(0.16)
+        logoView.layer.borderWidth = 1
+        logoView.layer.borderColor = theme.cgColor
+        logoView.layer.cornerRadius = 5
+        view.addSubview(logoView)
+
+        let dot = UIView()
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.layer.cornerRadius = 3
+        dot.backgroundColor = theme
+        logoView.addSubview(dot)
+
+        NSLayoutConstraint.activate([
+            logoView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            logoView.topAnchor.constraint(equalTo: statusLabel.topAnchor),
+            logoView.widthAnchor.constraint(equalToConstant: 18),
+            logoView.heightAnchor.constraint(equalToConstant: 18),
+
+            dot.centerXAnchor.constraint(equalTo: logoView.centerXAnchor),
+            dot.centerYAnchor.constraint(equalTo: logoView.centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 6),
+            dot.heightAnchor.constraint(equalToConstant: 6)
+        ])
+    }
+
     // MARK: - 搭建界面（固定横屏布局）
     private func setupUI() {
         // ---- 顶部：状态 / 目标 / 选择设备 ----
@@ -161,9 +192,11 @@ class ViewController: UIViewController {
         deviceButton.addTarget(self, action: #selector(openDevicePanel), for: .touchUpInside)
         view.addSubview(deviceButton)
 
+        setupTopLogo()
+
         NSLayoutConstraint.activate([
             statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            statusLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            statusLabel.leadingAnchor.constraint(equalTo: logoView.trailingAnchor, constant: 8),
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: deviceButton.leadingAnchor, constant: -12),
             deviceLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
             deviceLabel.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
@@ -231,7 +264,7 @@ class ViewController: UIViewController {
         pad.clipsToBounds = false
         padContainer.addSubview(pad)
 
-        padHint.text = "框内移动光标 · 点按按钮点击"
+        padHint.text = "框内移动光标 · 轻点点击 · 拖动滑动"
         padHint.textColor = .lightGray
         padHint.font = .systemFont(ofSize: 14)
         padHint.textAlignment = .center
@@ -274,8 +307,7 @@ class ViewController: UIViewController {
         view.addSubview(morePanel)
 
         let moreItems: [(String, UInt8)] = [
-            ("◐ 熄屏", ACT_SCREEN_OFF), ("☀ 亮屏", ACT_SCREEN_ON),
-            ("＋ 音量+", ACT_VOL_UP), ("－ 音量-", ACT_VOL_DOWN)
+            ("◐ 熄屏", ACT_SCREEN_OFF), ("☀ 亮屏", ACT_SCREEN_ON)
         ]
         var prev: UIView? = nil
         for (title, action) in moreItems {
@@ -297,43 +329,76 @@ class ViewController: UIViewController {
             ])
             prev = b
         }
-        scrollSpeedLabel.text = "滚轮速度"
+
+        // 音量行：−  音量  +
+        let volumeLabel = UILabel()
+        volumeLabel.text = "音量"
+        volumeLabel.textColor = .lightGray
+        volumeLabel.font = .systemFont(ofSize: 12)
+        volumeLabel.translatesAutoresizingMaskIntoConstraints = false
+        morePanel.addSubview(volumeLabel)
+
+        volumeMinusButton = makeStepButton("−")
+        volumeMinusButton.tag = Int(ACT_VOL_DOWN)
+        volumeMinusButton.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
+        morePanel.addSubview(volumeMinusButton)
+
+        volumePlusButton = makeStepButton("+")
+        volumePlusButton.tag = Int(ACT_VOL_UP)
+        volumePlusButton.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
+        morePanel.addSubview(volumePlusButton)
+
+        NSLayoutConstraint.activate([
+            volumeMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+            volumeMinusButton.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor, constant: 10),
+            volumeMinusButton.widthAnchor.constraint(equalToConstant: 28),
+            volumeMinusButton.heightAnchor.constraint(equalToConstant: 28),
+
+            volumeLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
+            volumeLabel.centerYAnchor.constraint(equalTo: volumeMinusButton.centerYAnchor),
+
+            volumePlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            volumePlusButton.centerYAnchor.constraint(equalTo: volumeMinusButton.centerYAnchor),
+            volumePlusButton.widthAnchor.constraint(equalToConstant: 28),
+            volumePlusButton.heightAnchor.constraint(equalToConstant: 28)
+        ])
+        prev = volumeMinusButton
+
+        // 滚轮速度行：−  滚轮速度 1.0×  +
         scrollSpeedLabel.textColor = .lightGray
         scrollSpeedLabel.font = .systemFont(ofSize: 12)
         scrollSpeedLabel.translatesAutoresizingMaskIntoConstraints = false
         morePanel.addSubview(scrollSpeedLabel)
 
-        scrollSpeedValueLabel.textColor = theme
-        scrollSpeedValueLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        scrollSpeedValueLabel.textAlignment = .right
-        scrollSpeedValueLabel.translatesAutoresizingMaskIntoConstraints = false
-        morePanel.addSubview(scrollSpeedValueLabel)
+        speedMinusButton = makeStepButton("−")
+        speedMinusButton.tag = 0
+        speedMinusButton.addTarget(self, action: #selector(scrollSpeedStep(_:)), for: .touchUpInside)
+        morePanel.addSubview(speedMinusButton)
 
-        scrollSpeedSlider.minimumValue = 0
-        scrollSpeedSlider.maximumValue = 1
-        scrollSpeedSlider.value = Float(scrollSpeed)
-        scrollSpeedSlider.tintColor = theme
-        scrollSpeedSlider.translatesAutoresizingMaskIntoConstraints = false
-        scrollSpeedSlider.addTarget(self, action: #selector(scrollSpeedChanged(_:)), for: .valueChanged)
-        morePanel.addSubview(scrollSpeedSlider)
+        speedPlusButton = makeStepButton("+")
+        speedPlusButton.tag = 1
+        speedPlusButton.addTarget(self, action: #selector(scrollSpeedStep(_:)), for: .touchUpInside)
+        morePanel.addSubview(speedPlusButton)
         updateScrollSpeedLabel()
 
         NSLayoutConstraint.activate([
-            scrollSpeedLabel.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-            scrollSpeedLabel.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor, constant: 10),
-            scrollSpeedValueLabel.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
-            scrollSpeedValueLabel.centerYAnchor.constraint(equalTo: scrollSpeedLabel.centerYAnchor),
-            scrollSpeedValueLabel.widthAnchor.constraint(equalToConstant: 42),
+            speedMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+            speedMinusButton.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor, constant: 10),
+            speedMinusButton.widthAnchor.constraint(equalToConstant: 28),
+            speedMinusButton.heightAnchor.constraint(equalToConstant: 28),
 
-            scrollSpeedSlider.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-            scrollSpeedSlider.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
-            scrollSpeedSlider.topAnchor.constraint(equalTo: scrollSpeedLabel.bottomAnchor, constant: 6),
-            scrollSpeedSlider.heightAnchor.constraint(equalToConstant: 24),
+            scrollSpeedLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
+            scrollSpeedLabel.centerYAnchor.constraint(equalTo: speedMinusButton.centerYAnchor),
+
+            speedPlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            speedPlusButton.centerYAnchor.constraint(equalTo: speedMinusButton.centerYAnchor),
+            speedPlusButton.widthAnchor.constraint(equalToConstant: 28),
+            speedPlusButton.heightAnchor.constraint(equalToConstant: 28),
 
             morePanel.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 8),
             morePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
-            morePanel.widthAnchor.constraint(equalToConstant: 150),
-            morePanel.heightAnchor.constraint(equalToConstant: 216)
+            morePanel.widthAnchor.constraint(equalToConstant: 176),
+            morePanel.heightAnchor.constraint(equalToConstant: 168)
         ])
     }
 
@@ -522,6 +587,19 @@ class ViewController: UIViewController {
     }
 
     // MARK: - 按钮
+    private func makeStepButton(_ title: String) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.setTitleColor(theme, for: .normal)
+        b.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
+        b.backgroundColor = theme.withAlphaComponent(0.08)
+        b.layer.borderWidth = 1
+        b.layer.borderColor = theme.cgColor
+        b.layer.cornerRadius = 6
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
+    }
+
     private func makeButton(icon: String, title: String, action: UInt8) -> UIButton {
         let b = UIButton(type: .system)
         b.backgroundColor = theme.withAlphaComponent(0.13)
@@ -630,11 +708,12 @@ class ViewController: UIViewController {
     }
 
     private func updateScrollSpeedLabel() {
-        scrollSpeedValueLabel.text = String(format: "%.1f×", Double(0.5 + scrollSpeed))
+        scrollSpeedLabel.text = String(format: "滚轮速度 %.1f×", Double(0.5 + scrollSpeed))
     }
 
-    @objc private func scrollSpeedChanged(_ slider: UISlider) {
-        scrollSpeed = CGFloat(slider.value)
+    @objc private func scrollSpeedStep(_ sender: UIButton) {
+        let delta: CGFloat = sender.tag == 1 ? 0.1 : -0.1
+        scrollSpeed = max(0, min(1, scrollSpeed + delta))
         updateScrollSpeedLabel()
     }
 
@@ -691,7 +770,7 @@ class ViewController: UIViewController {
     }
 
     @objc private func moreTapped(_ sender: UIButton) {
-        morePanel.isHidden = true
+        // 面板保持打开，方便连续点音量 +/-
         ble.send(action: UInt8(sender.tag), x1: 0, y1: 0, x2: 0, y2: 0)
     }
 
@@ -701,7 +780,7 @@ class ViewController: UIViewController {
         UIView.animate(withDuration: 0.18) { v.backgroundColor = c }
     }
 
-    // MARK: - 触控框：只移动光标
+    // MARK: - 触控框：移动光标 + 点击 + 拖动（无长按）
     private func pointInPad(_ p: CGPoint) -> CGPoint? {
         let r = pad.convert(pad.bounds, to: view)
         return r.contains(p) ? p : nil
@@ -746,6 +825,7 @@ class ViewController: UIViewController {
             return
         }
         guard pointInPad(p) != nil else { return }
+        touchStart = p
         moveCursor(to: p)
         sendCursorMove()
     }
@@ -768,7 +848,17 @@ class ViewController: UIViewController {
         if pointInPad(p) != nil {
             moveCursor(to: p)
         }
-        // 只补发最后一次 MOVE，目标端圆点停留在这里；绝不触发 CLICK/LONGPRESS
+
+        let dist = hypot(p.x - touchStart.x, p.y - touchStart.y)
+        if dist < 12 {
+            // 轻点：在当前光标位置点击
+            sendActionAtCursor(ACT_CLICK)
+        } else {
+            // 拖动：从起点到终点滑动；不触发长按
+            let (sx, sy) = normalize(touchStart)
+            let (ex, ey) = normalize(p)
+            ble.send(action: ACT_SWIPE, x1: sx, y1: sy, x2: ex, y2: ey)
+        }
         sendCursorMove()
     }
 

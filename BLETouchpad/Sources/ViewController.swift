@@ -411,6 +411,8 @@ class ViewController: UIViewController {
         tapInnerButton = b
         tapButton.addSubview(b)
         tapButton.translatesAutoresizingMaskIntoConstraints = false
+        // 必须先加入视图层级，才能激活引用 actionRow 的约束，否则启动时直接崩溃
+        actionRow.addSubview(tapButton)
         NSLayoutConstraint.activate([
             b.leadingAnchor.constraint(equalTo: tapButton.leadingAnchor),
             b.trailingAnchor.constraint(equalTo: tapButton.trailingAnchor),
@@ -421,7 +423,6 @@ class ViewController: UIViewController {
             tapButton.widthAnchor.constraint(equalToConstant: 100),
             tapButton.heightAnchor.constraint(equalToConstant: 48)
         ])
-        actionRow.addSubview(tapButton)
     }
 
     @objc private func clickButtonDown() {

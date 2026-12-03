@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# 同一分支只保留最新构建，避免旧任务晚完成覆盖 ci-logs 产物
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-15

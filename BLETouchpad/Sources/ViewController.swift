@@ -1,8 +1,9 @@
 import UIKit
 import QuartzCore
 
-/// iPhone 端：固定摇杆版。摇杆只移动目标端圆点，摇杆本身不点击。
-/// 按住「点击」按钮 + 推摇杆 = 拖动；「点击」按钮单独长按 5 秒 = 长按。
+/// iPhone 端：固定摇杆版（跟手 + 速度可调）。摇杆只移动目标端圆点，摇杆本身不点击。
+/// 摇杆头实时跟随手指在底盘内的位置；按住「点击」+ 推摇杆 = 拖动；「点击」单独长按 5 秒 = 长按。
+/// 摇杆大小/位置放大右移；摇杆速度在「更多」面板用 − 标签 + 调节。
 class ViewController: UIViewController {
 
     // MARK: - 动作码（与安卓端一致）
@@ -36,6 +37,9 @@ class ViewController: UIViewController {
     private var volumePlusButton: UIButton!
     private var speedMinusButton: UIButton!
     private var speedPlusButton: UIButton!
+    private let joystickSpeedLabel = UILabel()
+    private var joystickMinusButton: UIButton!
+    private var joystickPlusButton: UIButton!
     private let scrollStrip = UIView()
     private let scrollTrack = UIView()
     private let scrollThumb = UIView()
@@ -91,10 +95,24 @@ class ViewController: UIViewController {
     private var scrollThreshold: CGFloat { 48 - scrollSpeed * 24 }
     private var scrollInterval: TimeInterval { 0.42 - scrollSpeed * 0.20 }
 
+    // MARK: - 摇杆速度状态（默认 1.0×）
+    private let joystickSpeedKey = "bletouchpad.joystickSpeed"
+    private var joystickSpeed: CGFloat {
+        get {
+            let v = UserDefaults.standard.object(forKey: joystickSpeedKey) as? Float ?? 0.5
+            return max(0, min(1, CGFloat(v)))
+        }
+        set {
+            UserDefaults.standard.set(Float(newValue), forKey: joystickSpeedKey)
+        }
+    }
+    // 摇杆光标移动速度倍率：0.5×~1.5×
+    private var joystickMoveSpeed: CGFloat { 0.55 * (0.5 + joystickSpeed) }
+
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=JOYSTICK_DRAG_V17")
+        print("[BLETouchpad] layout=JOYSTICK_FOLLOW_V18")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -253,8 +271,8 @@ class ViewController: UIViewController {
             tapButton.topAnchor.constraint(equalTo: scrollStrip.bottomAnchor, constant: 10),
             tapButton.bottomAnchor.constraint(equalTo: buttonStack.bottomAnchor),
 
-            joystickContainer.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 14),
-            joystickContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            joystickContainer.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 22),
+            joystickContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
             joystickContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 62),
             joystickContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16)
         ])
@@ -268,7 +286,7 @@ class ViewController: UIViewController {
         joystickBase.backgroundColor = UIColor(red: 0.04, green: 0.10, blue: 0.18, alpha: 1.0)
         joystickBase.layer.borderWidth = 2.5
         joystickBase.layer.borderColor = theme.cgColor
-        joystickBase.layer.cornerRadius = 90
+        joystickBase.layer.cornerRadius = 110
         joystickBase.isUserInteractionEnabled = true
         joystickBase.translatesAutoresizingMaskIntoConstraints = false
         joystickContainer.addSubview(joystickBase)
@@ -276,7 +294,7 @@ class ViewController: UIViewController {
         joystickRing.backgroundColor = .clear
         joystickRing.layer.borderWidth = 2
         joystickRing.layer.borderColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0).cgColor
-        joystickRing.layer.cornerRadius = 55
+        joystickRing.layer.cornerRadius = 70
         joystickRing.isUserInteractionEnabled = false
         joystickRing.translatesAutoresizingMaskIntoConstraints = false
         joystickBase.addSubview(joystickRing)
@@ -284,7 +302,7 @@ class ViewController: UIViewController {
         joystickKnob.backgroundColor = theme
         joystickKnob.layer.borderWidth = 2
         joystickKnob.layer.borderColor = bg.cgColor
-        joystickKnob.layer.cornerRadius = 22
+        joystickKnob.layer.cornerRadius = 28
         joystickKnob.isUserInteractionEnabled = false
         joystickKnob.translatesAutoresizingMaskIntoConstraints = false
         joystickBase.addSubview(joystickKnob)
@@ -298,19 +316,19 @@ class ViewController: UIViewController {
 
         NSLayoutConstraint.activate([
             joystickBase.centerXAnchor.constraint(equalTo: joystickContainer.centerXAnchor),
-            joystickBase.centerYAnchor.constraint(equalTo: joystickContainer.centerYAnchor, constant: -12),
-            joystickBase.widthAnchor.constraint(equalToConstant: 180),
-            joystickBase.heightAnchor.constraint(equalToConstant: 180),
+            joystickBase.centerYAnchor.constraint(equalTo: joystickContainer.centerYAnchor, constant: -16),
+            joystickBase.widthAnchor.constraint(equalToConstant: 220),
+            joystickBase.heightAnchor.constraint(equalToConstant: 220),
 
             joystickRing.centerXAnchor.constraint(equalTo: joystickBase.centerXAnchor),
             joystickRing.centerYAnchor.constraint(equalTo: joystickBase.centerYAnchor),
-            joystickRing.widthAnchor.constraint(equalToConstant: 110),
-            joystickRing.heightAnchor.constraint(equalToConstant: 110),
+            joystickRing.widthAnchor.constraint(equalToConstant: 140),
+            joystickRing.heightAnchor.constraint(equalToConstant: 140),
 
             joystickKnob.centerXAnchor.constraint(equalTo: joystickBase.centerXAnchor),
             joystickKnob.centerYAnchor.constraint(equalTo: joystickBase.centerYAnchor),
-            joystickKnob.widthAnchor.constraint(equalToConstant: 44),
-            joystickKnob.heightAnchor.constraint(equalToConstant: 44),
+            joystickKnob.widthAnchor.constraint(equalToConstant: 56),
+            joystickKnob.heightAnchor.constraint(equalToConstant: 56),
 
             joystickHint.centerXAnchor.constraint(equalTo: joystickContainer.centerXAnchor),
             joystickHint.bottomAnchor.constraint(equalTo: joystickContainer.bottomAnchor, constant: -8)
@@ -323,19 +341,13 @@ class ViewController: UIViewController {
     }
 
     @objc private func joystickPanned(_ gr: UIPanGestureRecognizer) {
-        switch gr.state {
-        case .began:
-            joystickPanActive = true
-            if clickButtonHeld {
-                dragUsedWhileHeld = true
-                longPressTimer?.invalidate()
-            }
-            startJoystickLoop()
-
-        case .changed:
-            let t = gr.translation(in: joystickBase)
-            let maxR = joystickBase.bounds.width / 2 - 30
-            var offset = CGSize(width: t.x, height: t.y)
+        // 摇杆头跟随手指在底盘内的绝对位置，而不是从按下点算起的位移，
+        // 这样按下瞬间不会跳变，推起来"跟手"。
+        func updateKnob(with gr: UIPanGestureRecognizer) {
+            let loc = gr.location(in: joystickBase)
+            let center = CGPoint(x: joystickBase.bounds.midX, y: joystickBase.bounds.midY)
+            let maxR = joystickBase.bounds.width / 2 - 34
+            var offset = CGSize(width: loc.x - center.x, height: loc.y - center.y)
             let dist = hypot(offset.width, offset.height)
             if dist > maxR {
                 offset.width = offset.width / dist * maxR
@@ -343,6 +355,20 @@ class ViewController: UIViewController {
             }
             joystickKnob.transform = CGAffineTransform(translationX: offset.width, y: offset.height)
             joystickValue = CGPoint(x: offset.width / maxR, y: -offset.height / maxR)
+        }
+
+        switch gr.state {
+        case .began:
+            joystickPanActive = true
+            if clickButtonHeld {
+                dragUsedWhileHeld = true
+                longPressTimer?.invalidate()
+            }
+            updateKnob(with: gr)
+            startJoystickLoop()
+
+        case .changed:
+            updateKnob(with: gr)
 
         case .ended, .cancelled, .failed:
             joystickPanActive = false
@@ -383,7 +409,7 @@ class ViewController: UIViewController {
         guard abs(joystickValue.x) > 0.02 || abs(joystickValue.y) > 0.02 else { return }
 
         let prev = lastCursor
-        let speed: CGFloat = 0.55
+        let speed = joystickMoveSpeed
         lastCursor.x = max(0, min(1, lastCursor.x + joystickValue.x * speed * CGFloat(dt)))
         lastCursor.y = max(0, min(1, lastCursor.y - joystickValue.y * speed * CGFloat(dt)))
 
@@ -647,7 +673,38 @@ class ViewController: UIViewController {
             morePanel.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 8),
             morePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
             morePanel.widthAnchor.constraint(equalToConstant: 176),
-            morePanel.heightAnchor.constraint(equalToConstant: 168)
+            morePanel.heightAnchor.constraint(equalToConstant: 206)
+        ])
+        prev = speedMinusButton
+
+        // 摇杆速度：与音量/滚轮速度同款 − 标签 + 样式
+        joystickSpeedLabel.textColor = .lightGray
+        joystickSpeedLabel.font = .systemFont(ofSize: 12)
+        joystickSpeedLabel.translatesAutoresizingMaskIntoConstraints = false
+        morePanel.addSubview(joystickSpeedLabel)
+
+        joystickMinusButton = makeStepButton("−")
+        joystickMinusButton.tag = 0
+        joystickMinusButton.addTarget(self, action: #selector(joystickSpeedStep(_:)), for: .touchUpInside)
+        morePanel.addSubview(joystickMinusButton)
+
+        joystickPlusButton = makeStepButton("+")
+        joystickPlusButton.tag = 1
+        joystickPlusButton.addTarget(self, action: #selector(joystickSpeedStep(_:)), for: .touchUpInside)
+        morePanel.addSubview(joystickPlusButton)
+        updateJoystickSpeedLabel()
+
+        NSLayoutConstraint.activate([
+            joystickMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+            joystickMinusButton.topAnchor.constraint(equalTo: prev!.bottomAnchor, constant: 10),
+            joystickMinusButton.widthAnchor.constraint(equalToConstant: 28),
+            joystickMinusButton.heightAnchor.constraint(equalToConstant: 28),
+            joystickSpeedLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
+            joystickSpeedLabel.centerYAnchor.constraint(equalTo: joystickMinusButton.centerYAnchor),
+            joystickPlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            joystickPlusButton.centerYAnchor.constraint(equalTo: joystickMinusButton.centerYAnchor),
+            joystickPlusButton.widthAnchor.constraint(equalToConstant: 28),
+            joystickPlusButton.heightAnchor.constraint(equalToConstant: 28)
         ])
     }
 
@@ -659,6 +716,16 @@ class ViewController: UIViewController {
         let delta: CGFloat = sender.tag == 1 ? 0.1 : -0.1
         scrollSpeed = max(0, min(1, scrollSpeed + delta))
         updateScrollSpeedLabel()
+    }
+
+    private func updateJoystickSpeedLabel() {
+        joystickSpeedLabel.text = String(format: "摇杆速度 %.1f×", Double(0.5 + joystickSpeed))
+    }
+
+    @objc private func joystickSpeedStep(_ sender: UIButton) {
+        let delta: CGFloat = sender.tag == 1 ? 0.1 : -0.1
+        joystickSpeed = max(0, min(1, joystickSpeed + delta))
+        updateJoystickSpeedLabel()
     }
 
     // MARK: - 设备选择面板

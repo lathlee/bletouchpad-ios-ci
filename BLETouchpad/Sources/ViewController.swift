@@ -114,7 +114,7 @@ class ViewController: UIViewController {
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=PORTRAIT_V19")
+        print("[BLETouchpad] layout=PORTRAIT_V19 fix=SCROLL_THUMB_RANGE_V192")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -530,7 +530,12 @@ class ViewController: UIViewController {
             let t = gr.translation(in: scrollStrip)
             scrollAccum += t.y - lastScrollY
             lastScrollY = t.y
-            scrollThumb.transform = CGAffineTransform(translationX: 0, y: max(-30, min(30, t.y)))
+            // 滑块按手指在轨道中的实际位置移动，范围随展开后的轨道高度动态计算；
+            // 不再硬编码 ±30pt，保证能拖到轨道顶端和底部。
+            let loc = gr.location(in: scrollTrack)
+            let maxThumbY = max(0, (scrollTrack.bounds.height - scrollThumb.bounds.height) / 2)
+            let thumbY = max(-maxThumbY, min(maxThumbY, loc.y - scrollTrack.bounds.midY))
+            scrollThumb.transform = CGAffineTransform(translationX: 0, y: thumbY)
             let now = Date().timeIntervalSince1970
             if abs(scrollAccum) >= scrollThreshold && now - lastScrollSendTime > scrollInterval {
                 sendScrollSwipe(up: scrollAccum < 0)
@@ -572,25 +577,33 @@ class ViewController: UIViewController {
         view.addSubview(morePanel)
 
         var prev: UIView? = nil
+        // 熄屏 / 亮屏横向并排，各自带按钮框
+        let screenRow = UIStackView()
+        screenRow.axis = .horizontal
+        screenRow.distribution = .fillEqually
+        screenRow.spacing = 8
+        screenRow.translatesAutoresizingMaskIntoConstraints = false
+        morePanel.addSubview(screenRow)
         for (title, action) in [("◐ 熄屏", ACT_SCREEN_OFF), ("☀ 亮屏", ACT_SCREEN_ON)] {
             let b = UIButton(type: .system)
             b.setTitle(title, for: .normal)
             b.setTitleColor(theme, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 13)
-            b.contentHorizontalAlignment = .left
+            b.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+            b.backgroundColor = theme.withAlphaComponent(0.08)
+            b.layer.borderWidth = 1
+            b.layer.borderColor = theme.cgColor
+            b.layer.cornerRadius = 6
             b.tag = Int(action)
             b.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
-            b.translatesAutoresizingMaskIntoConstraints = false
-            morePanel.addSubview(b)
-            NSLayoutConstraint.activate([
-                b.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-                b.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
-                b.heightAnchor.constraint(equalToConstant: 30),
-                b.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor,
-                                       constant: prev == nil ? 6 : 2)
-            ])
-            prev = b
+            screenRow.addArrangedSubview(b)
         }
+        NSLayoutConstraint.activate([
+            screenRow.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+            screenRow.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            screenRow.topAnchor.constraint(equalTo: morePanel.topAnchor, constant: 6),
+            screenRow.heightAnchor.constraint(equalToConstant: 30)
+        ])
+        prev = screenRow
 
         // 音量行
         let volumeLabel = UILabel()
@@ -680,7 +693,7 @@ class ViewController: UIViewController {
             morePanel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             morePanel.bottomAnchor.constraint(equalTo: buttonStack.topAnchor, constant: -8),
             morePanel.widthAnchor.constraint(equalToConstant: 200),
-            morePanel.heightAnchor.constraint(equalToConstant: 184)
+            morePanel.heightAnchor.constraint(equalToConstant: 154)
         ])
     }
 

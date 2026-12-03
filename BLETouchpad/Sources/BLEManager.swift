@@ -115,8 +115,10 @@ final class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         let hasService = uuids.contains { $0.uuidString.uppercased().hasPrefix("FFE0") }
         if filterByService && !hasService { return }
 
-        let rawName = peripheral.name ?? ""
-        let name = rawName.isEmpty ? "未命名设备" : rawName
+        let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? ""
+        let rawName = advName.isEmpty ? (peripheral.name ?? "") : advName
+        let shortUUID = peripheral.identifier.uuidString.prefix(8)
+        let name = rawName.isEmpty ? "未命名设备 \(shortUUID)" : rawName
         let item = DiscoveredDevice(peripheral: peripheral,
                                     name: name,
                                     rssi: RSSI.intValue,

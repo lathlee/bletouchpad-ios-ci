@@ -1,14 +1,15 @@
 import UIKit
+import QuartzCore
 
-/// iPhone 端：远程触控板（盲操作）。固定横屏，左侧按钮列 + 右侧触控框。
-/// v1.4：触控框只移动光标，不再触发点击/长按/滑动；点触统一由「点击」按钮完成。
+/// iPhone 端：固定摇杆版。摇杆只移动目标端圆点，摇杆本身不点击。
+/// 按住「点击」按钮 + 推摇杆 = 拖动；「点击」按钮单独长按 5 秒 = 长按。
 class ViewController: UIViewController {
 
     // MARK: - 动作码（与安卓端一致）
     private let ACT_MOVE: UInt8       = 0
     private let ACT_CLICK: UInt8      = 1
     private let ACT_LONGPRESS: UInt8  = 2
-    private let ACT_SWIPE: UInt8      = 3 // 协议保留，触控框不再发送
+    private let ACT_SWIPE: UInt8      = 3
     private let ACT_BACK: UInt8       = 4
     private let ACT_HOME: UInt8       = 5
     private let ACT_RECENTS: UInt8    = 6
@@ -17,8 +18,8 @@ class ViewController: UIViewController {
     private let ACT_VOL_UP: UInt8     = 9
     private let ACT_VOL_DOWN: UInt8   = 10
 
-    /// 「点击」按钮专用 tag，避免和系统动作码冲突
     private let TAP_BUTTON: UInt8 = 254
+    private let LONG_PRESS_SECONDS: TimeInterval = 5.0
 
     // 主题
     private let theme = UIColor(red: 0.31, green: 0.69, blue: 1.0, alpha: 1.0)
@@ -39,15 +40,13 @@ class ViewController: UIViewController {
     private let scrollTrack = UIView()
     private let scrollThumb = UIView()
     private let tapButton: UIButton = UIButton(type: .system)
+    private var tapInnerButton: UIButton!
     private let morePanel = UIView()
-    private let padContainer = UIView()
-    private let pad = UIView()
-    private let padHint = UILabel()
-    private let ratioTag = UILabel()
-    private let cursorView = UIView()
-
-    /// 目标屏幕宽高比
-    private var padRatio: CGFloat = 16.0 / 9.0
+    private let joystickContainer = UIView()
+    private let joystickBase = UIView()
+    private let joystickRing = UIView()
+    private let joystickKnob = UIView()
+    private let joystickHint = UILabel()
 
     // MARK: - 设备选择面板
     private var devicePanel: UIView!
@@ -57,15 +56,23 @@ class ViewController: UIViewController {
 
     private let ble = BLEManager.shared
 
-    // 光标状态：点击按钮使用最后一次光标位置
+    // MARK: - 光标 / 摇杆状态
     private var lastCursor: (x: CGFloat, y: CGFloat) = (x: 0.5, y: 0.5)
-    private var clickLongPressFired = false
-    private var touchStart: CGPoint = .zero
+    private var joystickPanActive = false
+    private var joystickValue: CGPoint = .zero
+    private var displayLink: CADisplayLink?
+    private var lastTickTime: CFTimeInterval = 0
 
-    // 滚轮条状态
+    // MARK: - 点击按钮状态
+    private var clickButtonHeld = false
+    private var longPressFired = false
+    private var dragUsedWhileHeld = false
+    private var longPressTimer: Timer?
+    private var lastDragSendTime: TimeInterval = 0
+
+    // MARK: - 滚轮条状态
     private let scrollSpeedKey = "bletouchpad.scrollSpeed"
     private var scrollPanActive = false
-    private var scrollTouchStarted = false
     private var scrollAccum: CGFloat = 0
     private var lastScrollY: CGFloat = 0
     private var lastScrollSendTime: TimeInterval = 0
@@ -87,12 +94,21 @@ class ViewController: UIViewController {
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=LOGO_TAP_DRAG_V16")
+        print("[BLETouchpad] layout=JOYSTICK_DRAG_V17")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
         bindBLE()
         ble.startScan()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        invalidateJoystickLoop()
+    }
+
+    deinit {
+        invalidateJoystickLoop()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -108,11 +124,6 @@ class ViewController: UIViewController {
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
     override var shouldAutorotate: Bool { true }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        layoutPad()
-    }
 
     // MARK: - BLE 回调
     private func bindBLE() {
@@ -131,11 +142,8 @@ class ViewController: UIViewController {
         ble.onScreenInfo = { [weak self] orientation, w, h in
             DispatchQueue.main.async {
                 guard let self = self, w > 0, h > 0 else { return }
-                self.padRatio = CGFloat(w) / CGFloat(h)
-                self.ratioTag.text = String(format: "%d×%d", w, h)
                 self.deviceLabel.text = String(format: "目标：%d×%d %@", w, h,
                                                orientation == 1 ? "横屏" : "竖屏")
-                self.layoutPad()
             }
         }
     }
@@ -159,7 +167,6 @@ class ViewController: UIViewController {
             logoView.topAnchor.constraint(equalTo: statusLabel.topAnchor),
             logoView.widthAnchor.constraint(equalToConstant: 18),
             logoView.heightAnchor.constraint(equalToConstant: 18),
-
             dot.centerXAnchor.constraint(equalTo: logoView.centerXAnchor),
             dot.centerYAnchor.constraint(equalTo: logoView.centerYAnchor),
             dot.widthAnchor.constraint(equalToConstant: 6),
@@ -167,9 +174,8 @@ class ViewController: UIViewController {
         ])
     }
 
-    // MARK: - 搭建界面（固定横屏布局）
+    // MARK: - 搭建界面
     private func setupUI() {
-        // ---- 顶部：状态 / 目标 / 选择设备 ----
         statusLabel.text = "● 初始化…"
         statusLabel.textColor = theme
         statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
@@ -207,7 +213,6 @@ class ViewController: UIViewController {
             deviceButton.heightAnchor.constraint(equalToConstant: 32)
         ])
 
-        // ---- 左侧按钮列 ----
         buttonStack.axis = .vertical
         buttonStack.distribution = .fillEqually
         buttonStack.spacing = 10
@@ -224,14 +229,12 @@ class ViewController: UIViewController {
             buttonStack.addArrangedSubview(makeButton(icon: icon, title: title, action: action))
         }
 
-        // ---- 「更多」右侧：上方滚轮条 + 下方点击按钮 ----
         setupScrollStrip()
         setupTapButton()
 
-        // ---- 右侧触控框容器 ----
-        padContainer.backgroundColor = .clear
-        padContainer.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(padContainer)
+        joystickContainer.backgroundColor = .clear
+        joystickContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(joystickContainer)
 
         NSLayoutConstraint.activate([
             buttonStack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
@@ -250,158 +253,155 @@ class ViewController: UIViewController {
             tapButton.topAnchor.constraint(equalTo: scrollStrip.bottomAnchor, constant: 10),
             tapButton.bottomAnchor.constraint(equalTo: buttonStack.bottomAnchor),
 
-            padContainer.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 14),
-            padContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
-            padContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 62),
-            padContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16)
+            joystickContainer.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 14),
+            joystickContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            joystickContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 62),
+            joystickContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16)
         ])
 
-        // ---- 触控框：frame 手动布局 ----
-        pad.layer.borderWidth = 3
-        pad.layer.borderColor = theme.cgColor
-        pad.layer.cornerRadius = 10
-        pad.backgroundColor = theme.withAlphaComponent(0.08)
-        pad.clipsToBounds = false
-        padContainer.addSubview(pad)
-
-        padHint.text = "框内移动光标 · 轻点点击 · 拖动滑动"
-        padHint.textColor = .lightGray
-        padHint.font = .systemFont(ofSize: 14)
-        padHint.textAlignment = .center
-        padHint.translatesAutoresizingMaskIntoConstraints = false
-        pad.addSubview(padHint)
-
-        ratioTag.text = "16:9"
-        ratioTag.textColor = theme
-        ratioTag.font = .systemFont(ofSize: 11, weight: .medium)
-        ratioTag.backgroundColor = bg.withAlphaComponent(0.9)
-        ratioTag.textAlignment = .center
-        ratioTag.layer.cornerRadius = 4
-        ratioTag.clipsToBounds = true
-        ratioTag.translatesAutoresizingMaskIntoConstraints = false
-        pad.addSubview(ratioTag)
-
-        NSLayoutConstraint.activate([
-            padHint.centerXAnchor.constraint(equalTo: pad.centerXAnchor),
-            padHint.centerYAnchor.constraint(equalTo: pad.centerYAnchor),
-            ratioTag.trailingAnchor.constraint(equalTo: pad.trailingAnchor, constant: -10),
-            ratioTag.bottomAnchor.constraint(equalTo: pad.bottomAnchor, constant: -10)
-        ])
-
-        cursorView.frame = CGRect(x: 0, y: 0, width: 26, height: 26)
-        cursorView.layer.cornerRadius = 13
-        cursorView.layer.borderWidth = 2
-        cursorView.layer.borderColor = theme.cgColor
-        cursorView.backgroundColor = theme.withAlphaComponent(0.18)
-        cursorView.isUserInteractionEnabled = false
-        cursorView.alpha = 0
-        pad.addSubview(cursorView)
-
-        // ---- 更多面板 ----
-        morePanel.backgroundColor = UIColor(red: 0.05, green: 0.11, blue: 0.20, alpha: 1)
-        morePanel.layer.borderWidth = 1
-        morePanel.layer.borderColor = theme.cgColor
-        morePanel.layer.cornerRadius = 10
-        morePanel.isHidden = true
-        morePanel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(morePanel)
-
-        let moreItems: [(String, UInt8)] = [
-            ("◐ 熄屏", ACT_SCREEN_OFF), ("☀ 亮屏", ACT_SCREEN_ON)
-        ]
-        var prev: UIView? = nil
-        for (title, action) in moreItems {
-            let b = UIButton(type: .system)
-            b.setTitle(title, for: .normal)
-            b.setTitleColor(theme, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 13)
-            b.contentHorizontalAlignment = .left
-            b.tag = Int(action)
-            b.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
-            b.translatesAutoresizingMaskIntoConstraints = false
-            morePanel.addSubview(b)
-            NSLayoutConstraint.activate([
-                b.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-                b.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
-                b.heightAnchor.constraint(equalToConstant: 34),
-                b.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor,
-                                       constant: prev == nil ? 6 : 2)
-            ])
-            prev = b
-        }
-
-        // 音量行：−  音量  +
-        let volumeLabel = UILabel()
-        volumeLabel.text = "音量"
-        volumeLabel.textColor = .lightGray
-        volumeLabel.font = .systemFont(ofSize: 12)
-        volumeLabel.translatesAutoresizingMaskIntoConstraints = false
-        morePanel.addSubview(volumeLabel)
-
-        volumeMinusButton = makeStepButton("−")
-        volumeMinusButton.tag = Int(ACT_VOL_DOWN)
-        volumeMinusButton.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
-        morePanel.addSubview(volumeMinusButton)
-
-        volumePlusButton = makeStepButton("+")
-        volumePlusButton.tag = Int(ACT_VOL_UP)
-        volumePlusButton.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
-        morePanel.addSubview(volumePlusButton)
-
-        NSLayoutConstraint.activate([
-            volumeMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-            volumeMinusButton.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor, constant: 10),
-            volumeMinusButton.widthAnchor.constraint(equalToConstant: 28),
-            volumeMinusButton.heightAnchor.constraint(equalToConstant: 28),
-
-            volumeLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
-            volumeLabel.centerYAnchor.constraint(equalTo: volumeMinusButton.centerYAnchor),
-
-            volumePlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
-            volumePlusButton.centerYAnchor.constraint(equalTo: volumeMinusButton.centerYAnchor),
-            volumePlusButton.widthAnchor.constraint(equalToConstant: 28),
-            volumePlusButton.heightAnchor.constraint(equalToConstant: 28)
-        ])
-        prev = volumeMinusButton
-
-        // 滚轮速度行：−  滚轮速度 1.0×  +
-        scrollSpeedLabel.textColor = .lightGray
-        scrollSpeedLabel.font = .systemFont(ofSize: 12)
-        scrollSpeedLabel.translatesAutoresizingMaskIntoConstraints = false
-        morePanel.addSubview(scrollSpeedLabel)
-
-        speedMinusButton = makeStepButton("−")
-        speedMinusButton.tag = 0
-        speedMinusButton.addTarget(self, action: #selector(scrollSpeedStep(_:)), for: .touchUpInside)
-        morePanel.addSubview(speedMinusButton)
-
-        speedPlusButton = makeStepButton("+")
-        speedPlusButton.tag = 1
-        speedPlusButton.addTarget(self, action: #selector(scrollSpeedStep(_:)), for: .touchUpInside)
-        morePanel.addSubview(speedPlusButton)
-        updateScrollSpeedLabel()
-
-        NSLayoutConstraint.activate([
-            speedMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-            speedMinusButton.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor, constant: 10),
-            speedMinusButton.widthAnchor.constraint(equalToConstant: 28),
-            speedMinusButton.heightAnchor.constraint(equalToConstant: 28),
-
-            scrollSpeedLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
-            scrollSpeedLabel.centerYAnchor.constraint(equalTo: speedMinusButton.centerYAnchor),
-
-            speedPlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
-            speedPlusButton.centerYAnchor.constraint(equalTo: speedMinusButton.centerYAnchor),
-            speedPlusButton.widthAnchor.constraint(equalToConstant: 28),
-            speedPlusButton.heightAnchor.constraint(equalToConstant: 28),
-
-            morePanel.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 8),
-            morePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
-            morePanel.widthAnchor.constraint(equalToConstant: 176),
-            morePanel.heightAnchor.constraint(equalToConstant: 168)
-        ])
+        setupJoystick()
+        setupMorePanel()
     }
 
+    // MARK: - 固定摇杆
+    private func setupJoystick() {
+        joystickBase.backgroundColor = UIColor(red: 0.04, green: 0.10, blue: 0.18, alpha: 1.0)
+        joystickBase.layer.borderWidth = 2.5
+        joystickBase.layer.borderColor = theme.cgColor
+        joystickBase.layer.cornerRadius = 90
+        joystickBase.isUserInteractionEnabled = true
+        joystickBase.translatesAutoresizingMaskIntoConstraints = false
+        joystickContainer.addSubview(joystickBase)
+
+        joystickRing.backgroundColor = .clear
+        joystickRing.layer.borderWidth = 2
+        joystickRing.layer.borderColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0).cgColor
+        joystickRing.layer.cornerRadius = 55
+        joystickRing.isUserInteractionEnabled = false
+        joystickRing.translatesAutoresizingMaskIntoConstraints = false
+        joystickBase.addSubview(joystickRing)
+
+        joystickKnob.backgroundColor = theme
+        joystickKnob.layer.borderWidth = 2
+        joystickKnob.layer.borderColor = bg.cgColor
+        joystickKnob.layer.cornerRadius = 22
+        joystickKnob.isUserInteractionEnabled = false
+        joystickKnob.translatesAutoresizingMaskIntoConstraints = false
+        joystickBase.addSubview(joystickKnob)
+
+        joystickHint.text = "摇杆 · 松开复位"
+        joystickHint.textColor = .lightGray
+        joystickHint.font = .systemFont(ofSize: 11)
+        joystickHint.textAlignment = .center
+        joystickHint.translatesAutoresizingMaskIntoConstraints = false
+        joystickContainer.addSubview(joystickHint)
+
+        NSLayoutConstraint.activate([
+            joystickBase.centerXAnchor.constraint(equalTo: joystickContainer.centerXAnchor),
+            joystickBase.centerYAnchor.constraint(equalTo: joystickContainer.centerYAnchor, constant: -12),
+            joystickBase.widthAnchor.constraint(equalToConstant: 180),
+            joystickBase.heightAnchor.constraint(equalToConstant: 180),
+
+            joystickRing.centerXAnchor.constraint(equalTo: joystickBase.centerXAnchor),
+            joystickRing.centerYAnchor.constraint(equalTo: joystickBase.centerYAnchor),
+            joystickRing.widthAnchor.constraint(equalToConstant: 110),
+            joystickRing.heightAnchor.constraint(equalToConstant: 110),
+
+            joystickKnob.centerXAnchor.constraint(equalTo: joystickBase.centerXAnchor),
+            joystickKnob.centerYAnchor.constraint(equalTo: joystickBase.centerYAnchor),
+            joystickKnob.widthAnchor.constraint(equalToConstant: 44),
+            joystickKnob.heightAnchor.constraint(equalToConstant: 44),
+
+            joystickHint.centerXAnchor.constraint(equalTo: joystickContainer.centerXAnchor),
+            joystickHint.bottomAnchor.constraint(equalTo: joystickContainer.bottomAnchor, constant: -8)
+        ])
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(joystickPanned(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        joystickBase.addGestureRecognizer(pan)
+    }
+
+    @objc private func joystickPanned(_ gr: UIPanGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            joystickPanActive = true
+            if clickButtonHeld {
+                dragUsedWhileHeld = true
+                longPressTimer?.invalidate()
+            }
+            startJoystickLoop()
+
+        case .changed:
+            let t = gr.translation(in: joystickBase)
+            let maxR = joystickBase.bounds.width / 2 - 30
+            var offset = CGSize(width: t.x, height: t.y)
+            let dist = hypot(offset.width, offset.height)
+            if dist > maxR {
+                offset.width = offset.width / dist * maxR
+                offset.height = offset.height / dist * maxR
+            }
+            joystickKnob.transform = CGAffineTransform(translationX: offset.width, y: offset.height)
+            joystickValue = CGPoint(x: offset.width / maxR, y: -offset.height / maxR)
+
+        case .ended, .cancelled, .failed:
+            joystickPanActive = false
+            joystickValue = .zero
+            UIView.animate(withDuration: 0.18) {
+                self.joystickKnob.transform = .identity
+            }
+            displayLink?.isPaused = true
+
+        @unknown default:
+            break
+        }
+    }
+
+    private func startJoystickLoop() {
+        if displayLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(joystickTick(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+        displayLink?.isPaused = false
+        lastTickTime = CACurrentMediaTime()
+    }
+
+    private func invalidateJoystickLoop() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func joystickTick(_ link: CADisplayLink) {
+        guard joystickPanActive else {
+            link.isPaused = true
+            return
+        }
+        let dt = min(0.05, link.timestamp - lastTickTime)
+        lastTickTime = link.timestamp
+
+        guard abs(joystickValue.x) > 0.02 || abs(joystickValue.y) > 0.02 else { return }
+
+        let prev = lastCursor
+        let speed: CGFloat = 0.55
+        lastCursor.x = max(0, min(1, lastCursor.x + joystickValue.x * speed * CGFloat(dt)))
+        lastCursor.y = max(0, min(1, lastCursor.y - joystickValue.y * speed * CGFloat(dt)))
+
+        if dragUsedWhileHeld {
+            let now = Date().timeIntervalSince1970
+            let moved = hypot(lastCursor.x - prev.x, lastCursor.y - prev.y)
+            if moved > 0.004 && now - lastDragSendTime > 0.08 {
+                ble.send(action: ACT_SWIPE,
+                         x1: prev.x, y1: prev.y,
+                         x2: lastCursor.x, y2: lastCursor.y)
+                lastDragSendTime = now
+            }
+        } else {
+            sendCursorMove()
+        }
+    }
+
+    // MARK: - 滚轮条
     private func setupScrollStrip() {
         scrollStrip.backgroundColor = UIColor(red: 0.05, green: 0.13, blue: 0.22, alpha: 1.0)
         scrollStrip.layer.borderWidth = 2
@@ -435,12 +435,10 @@ class ViewController: UIViewController {
             scrollTrack.topAnchor.constraint(equalTo: scrollStrip.topAnchor, constant: 18),
             scrollTrack.bottomAnchor.constraint(equalTo: scrollStrip.bottomAnchor, constant: -30),
             scrollTrack.widthAnchor.constraint(equalToConstant: 12),
-
             scrollThumb.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
             scrollThumb.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor, constant: -6),
             scrollThumb.widthAnchor.constraint(equalToConstant: 20),
             scrollThumb.heightAnchor.constraint(equalToConstant: 38),
-
             label.leadingAnchor.constraint(equalTo: scrollStrip.leadingAnchor),
             label.trailingAnchor.constraint(equalTo: scrollStrip.trailingAnchor),
             label.bottomAnchor.constraint(equalTo: scrollStrip.bottomAnchor, constant: -6)
@@ -452,16 +450,64 @@ class ViewController: UIViewController {
         scrollStrip.addGestureRecognizer(pan)
     }
 
+    @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            scrollPanActive = true
+            lastScrollY = 0
+            scrollAccum = 0
+
+        case .changed:
+            let t = gr.translation(in: scrollStrip)
+            scrollAccum += t.y - lastScrollY
+            lastScrollY = t.y
+            scrollThumb.transform = CGAffineTransform(translationX: 0,
+                                                      y: max(-30, min(30, t.y)))
+            let now = Date().timeIntervalSince1970
+            if abs(scrollAccum) >= scrollThreshold && now - lastScrollSendTime > scrollInterval {
+                sendScrollSwipe(up: scrollAccum < 0)
+                scrollAccum = 0
+                lastScrollSendTime = now
+            }
+
+        case .ended, .cancelled, .failed:
+            let now = Date().timeIntervalSince1970
+            if abs(scrollAccum) >= scrollThreshold * 0.5 && now - lastScrollSendTime > 0.15 {
+                sendScrollSwipe(up: scrollAccum < 0)
+                lastScrollSendTime = now
+            }
+            scrollPanActive = false
+            scrollAccum = 0
+            lastScrollY = 0
+            UIView.animate(withDuration: 0.18) {
+                self.scrollThumb.transform = .identity
+            }
+
+        @unknown default:
+            break
+        }
+    }
+
+    private func sendScrollSwipe(up: Bool) {
+        let x = lastCursor.x
+        let span = scrollSpan
+        let upper = min(0.94, lastCursor.y + span)
+        let lower = max(0.06, lastCursor.y - span)
+        let y1 = up ? upper : lower
+        let y2 = up ? lower : upper
+        ble.send(action: ACT_SWIPE, x1: x, y1: y1, x2: x, y2: y2)
+    }
+
+    // MARK: - 点击按钮
     private func setupTapButton() {
         let b = makeButton(icon: "◎", title: "点击", action: TAP_BUTTON)
         b.tag = Int(TAP_BUTTON)
         b.translatesAutoresizingMaskIntoConstraints = false
-
-        let longPress = UILongPressGestureRecognizer(target: self,
-                                                      action: #selector(clickButtonLongPressed(_:)))
-        longPress.minimumPressDuration = 0.55
-        longPress.cancelsTouchesInView = true
-        b.addGestureRecognizer(longPress)
+        b.addTarget(self, action: #selector(clickButtonDown), for: .touchDown)
+        b.addTarget(self, action: #selector(clickButtonUp), for: .touchUpInside)
+        b.addTarget(self, action: #selector(clickButtonCancel), for: .touchUpOutside)
+        b.addTarget(self, action: #selector(clickButtonCancel), for: .touchCancel)
+        tapInnerButton = b
 
         tapButton.addSubview(b)
         tapButton.translatesAutoresizingMaskIntoConstraints = false
@@ -472,6 +518,147 @@ class ViewController: UIViewController {
             b.bottomAnchor.constraint(equalTo: tapButton.bottomAnchor)
         ])
         view.addSubview(tapButton)
+    }
+
+    @objc private func clickButtonDown() {
+        clickButtonHeld = true
+        longPressFired = false
+        dragUsedWhileHeld = false
+        longPressTimer?.invalidate()
+        longPressTimer = Timer.scheduledTimer(withTimeInterval: LONG_PRESS_SECONDS,
+                                              repeats: false) { [weak self] _ in
+            guard let self = self, self.clickButtonHeld, !self.dragUsedWhileHeld else { return }
+            self.longPressFired = true
+            self.sendActionAtCursor(self.ACT_LONGPRESS)
+            self.flash(self.tapButton)
+        }
+    }
+
+    @objc private func clickButtonUp() {
+        longPressTimer?.invalidate()
+        if clickButtonHeld && !longPressFired && !dragUsedWhileHeld {
+            sendActionAtCursor(ACT_CLICK)
+            flash(tapButton)
+        }
+        clickButtonHeld = false
+        longPressFired = false
+        dragUsedWhileHeld = false
+    }
+
+    @objc private func clickButtonCancel() {
+        longPressTimer?.invalidate()
+        clickButtonHeld = false
+        longPressFired = false
+        dragUsedWhileHeld = false
+    }
+
+    // MARK: - 更多面板
+    private func setupMorePanel() {
+        morePanel.backgroundColor = UIColor(red: 0.05, green: 0.11, blue: 0.20, alpha: 1)
+        morePanel.layer.borderWidth = 1
+        morePanel.layer.borderColor = theme.cgColor
+        morePanel.layer.cornerRadius = 10
+        morePanel.isHidden = true
+        morePanel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(morePanel)
+
+        let moreItems: [(String, UInt8)] = [
+            ("◐ 熄屏", ACT_SCREEN_OFF), ("☀ 亮屏", ACT_SCREEN_ON)
+        ]
+        var prev: UIView? = nil
+        for (title, action) in moreItems {
+            let b = UIButton(type: .system)
+            b.setTitle(title, for: .normal)
+            b.setTitleColor(theme, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 13)
+            b.contentHorizontalAlignment = .left
+            b.tag = Int(action)
+            b.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
+            b.translatesAutoresizingMaskIntoConstraints = false
+            morePanel.addSubview(b)
+            NSLayoutConstraint.activate([
+                b.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+                b.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+                b.heightAnchor.constraint(equalToConstant: 34),
+                b.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor,
+                                       constant: prev == nil ? 6 : 2)
+            ])
+            prev = b
+        }
+
+        let volumeLabel = UILabel()
+        volumeLabel.text = "音量"
+        volumeLabel.textColor = .lightGray
+        volumeLabel.font = .systemFont(ofSize: 12)
+        volumeLabel.translatesAutoresizingMaskIntoConstraints = false
+        morePanel.addSubview(volumeLabel)
+
+        volumeMinusButton = makeStepButton("−")
+        volumeMinusButton.tag = Int(ACT_VOL_DOWN)
+        volumeMinusButton.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
+        morePanel.addSubview(volumeMinusButton)
+
+        volumePlusButton = makeStepButton("+")
+        volumePlusButton.tag = Int(ACT_VOL_UP)
+        volumePlusButton.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
+        morePanel.addSubview(volumePlusButton)
+
+        NSLayoutConstraint.activate([
+            volumeMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+            volumeMinusButton.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor, constant: 10),
+            volumeMinusButton.widthAnchor.constraint(equalToConstant: 28),
+            volumeMinusButton.heightAnchor.constraint(equalToConstant: 28),
+            volumeLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
+            volumeLabel.centerYAnchor.constraint(equalTo: volumeMinusButton.centerYAnchor),
+            volumePlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            volumePlusButton.centerYAnchor.constraint(equalTo: volumeMinusButton.centerYAnchor),
+            volumePlusButton.widthAnchor.constraint(equalToConstant: 28),
+            volumePlusButton.heightAnchor.constraint(equalToConstant: 28)
+        ])
+        prev = volumeMinusButton
+
+        scrollSpeedLabel.textColor = .lightGray
+        scrollSpeedLabel.font = .systemFont(ofSize: 12)
+        scrollSpeedLabel.translatesAutoresizingMaskIntoConstraints = false
+        morePanel.addSubview(scrollSpeedLabel)
+
+        speedMinusButton = makeStepButton("−")
+        speedMinusButton.tag = 0
+        speedMinusButton.addTarget(self, action: #selector(scrollSpeedStep(_:)), for: .touchUpInside)
+        morePanel.addSubview(speedMinusButton)
+
+        speedPlusButton = makeStepButton("+")
+        speedPlusButton.tag = 1
+        speedPlusButton.addTarget(self, action: #selector(scrollSpeedStep(_:)), for: .touchUpInside)
+        morePanel.addSubview(speedPlusButton)
+        updateScrollSpeedLabel()
+
+        NSLayoutConstraint.activate([
+            speedMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
+            speedMinusButton.topAnchor.constraint(equalTo: prev?.bottomAnchor ?? morePanel.topAnchor, constant: 10),
+            speedMinusButton.widthAnchor.constraint(equalToConstant: 28),
+            speedMinusButton.heightAnchor.constraint(equalToConstant: 28),
+            scrollSpeedLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
+            scrollSpeedLabel.centerYAnchor.constraint(equalTo: speedMinusButton.centerYAnchor),
+            speedPlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            speedPlusButton.centerYAnchor.constraint(equalTo: speedMinusButton.centerYAnchor),
+            speedPlusButton.widthAnchor.constraint(equalToConstant: 28),
+            speedPlusButton.heightAnchor.constraint(equalToConstant: 28),
+            morePanel.leadingAnchor.constraint(equalTo: tapButton.trailingAnchor, constant: 8),
+            morePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
+            morePanel.widthAnchor.constraint(equalToConstant: 176),
+            morePanel.heightAnchor.constraint(equalToConstant: 168)
+        ])
+    }
+
+    private func updateScrollSpeedLabel() {
+        scrollSpeedLabel.text = String(format: "滚轮速度 %.1f×", Double(0.5 + scrollSpeed))
+    }
+
+    @objc private func scrollSpeedStep(_ sender: UIButton) {
+        let delta: CGFloat = sender.tag == 1 ? 0.1 : -0.1
+        scrollSpeed = max(0, min(1, scrollSpeed + delta))
+        updateScrollSpeedLabel()
     }
 
     // MARK: - 设备选择面板
@@ -544,24 +731,20 @@ class ViewController: UIViewController {
             devicePanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -40),
             devicePanel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
             devicePanel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
-
             title.topAnchor.constraint(equalTo: devicePanel.topAnchor, constant: 12),
             title.leadingAnchor.constraint(equalTo: devicePanel.leadingAnchor, constant: 14),
             close.topAnchor.constraint(equalTo: devicePanel.topAnchor, constant: 8),
             close.trailingAnchor.constraint(equalTo: devicePanel.trailingAnchor, constant: -14),
-
             refresh.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 10),
             refresh.leadingAnchor.constraint(equalTo: devicePanel.leadingAnchor, constant: 14),
             allLabel.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
             allLabel.leadingAnchor.constraint(equalTo: refresh.trailingAnchor, constant: 16),
             showAllSwitch.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
             showAllSwitch.leadingAnchor.constraint(equalTo: allLabel.trailingAnchor, constant: 8),
-
             deviceTable.topAnchor.constraint(equalTo: refresh.bottomAnchor, constant: 12),
             deviceTable.leadingAnchor.constraint(equalTo: devicePanel.leadingAnchor, constant: 8),
             deviceTable.trailingAnchor.constraint(equalTo: devicePanel.trailingAnchor, constant: -8),
             deviceTable.bottomAnchor.constraint(equalTo: devicePanel.bottomAnchor, constant: -10),
-
             empty.centerXAnchor.constraint(equalTo: deviceTable.centerXAnchor),
             empty.centerYAnchor.constraint(equalTo: deviceTable.centerYAnchor)
         ])
@@ -648,125 +831,15 @@ class ViewController: UIViewController {
         }
     }
 
-    // MARK: - 触控框按目标比例居中
-    private func layoutPad() {
-        let box = padContainer.bounds
-        guard box.width > 2, box.height > 2 else { return }
-        let r = max(0.25, min(4.0, padRatio))
-        var w = box.width
-        var h = w / r
-        if h > box.height {
-            h = box.height
-            w = h * r
-        }
-        pad.frame = CGRect(x: (box.width - w) / 2,
-                           y: (box.height - h) / 2,
-                           width: w, height: h)
-    }
-
-    // MARK: - 按钮动作
     @objc private func buttonTapped(_ sender: UIButton) {
         if sender.tag == 255 {
             morePanel.isHidden.toggle()
             return
         }
-
+        if sender.tag == Int(TAP_BUTTON) { return }
         morePanel.isHidden = true
-
-        if sender.tag == Int(TAP_BUTTON) {
-            if clickLongPressFired {
-                clickLongPressFired = false
-                return
-            }
-            sendActionAtCursor(ACT_CLICK)
-            flash(sender)
-            return
-        }
-
         ble.send(action: UInt8(sender.tag), x1: 0, y1: 0, x2: 0, y2: 0)
         flash(sender)
-    }
-
-    @objc private func clickButtonLongPressed(_ gr: UILongPressGestureRecognizer) {
-        switch gr.state {
-        case .began:
-            clickLongPressFired = true
-            sendActionAtCursor(ACT_LONGPRESS)
-            flash(tapButton)
-        case .ended, .cancelled, .failed:
-            NSObject.cancelPreviousPerformRequests(withTarget: self,
-                                                   selector: #selector(resetClickLongPressFlag),
-                                                   object: nil)
-            perform(#selector(resetClickLongPressFlag), with: nil, afterDelay: 0.12)
-        default:
-            break
-        }
-    }
-
-    @objc private func resetClickLongPressFlag() {
-        clickLongPressFired = false
-    }
-
-    private func updateScrollSpeedLabel() {
-        scrollSpeedLabel.text = String(format: "滚轮速度 %.1f×", Double(0.5 + scrollSpeed))
-    }
-
-    @objc private func scrollSpeedStep(_ sender: UIButton) {
-        let delta: CGFloat = sender.tag == 1 ? 0.1 : -0.1
-        scrollSpeed = max(0, min(1, scrollSpeed + delta))
-        updateScrollSpeedLabel()
-    }
-
-    // MARK: - 滚轮条：上下滑动 = 目标页上下滑动
-    @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
-        switch gr.state {
-        case .began:
-            scrollPanActive = true
-            lastScrollY = 0
-            scrollAccum = 0
-
-        case .changed:
-            let t = gr.translation(in: scrollStrip)
-            let delta = t.y - lastScrollY
-            lastScrollY = t.y
-            scrollAccum += delta
-            scrollThumb.transform = CGAffineTransform(translationX: 0,
-                                                      y: max(-30, min(30, t.y)))
-
-            let now = Date().timeIntervalSince1970
-            if abs(scrollAccum) >= scrollThreshold && now - lastScrollSendTime > scrollInterval {
-                sendScrollSwipe(up: scrollAccum < 0)
-                scrollAccum = 0
-                lastScrollSendTime = now
-            }
-
-        case .ended, .cancelled, .failed:
-            let now = Date().timeIntervalSince1970
-            if abs(scrollAccum) >= scrollThreshold * 0.5 && now - lastScrollSendTime > 0.15 {
-                sendScrollSwipe(up: scrollAccum < 0)
-                lastScrollSendTime = now
-            }
-            scrollPanActive = false
-            scrollAccum = 0
-            lastScrollY = 0
-            UIView.animate(withDuration: 0.18) {
-                self.scrollThumb.transform = .identity
-            }
-
-        @unknown default:
-            break
-        }
-    }
-
-    private func sendScrollSwipe(up: Bool) {
-        // 哪里是光标，就在哪里滚：x 固定取当前光标 x，y 围绕当前光标上下取一段
-        let x = lastCursor.x
-        let span = scrollSpan
-        let upper = min(0.94, lastCursor.y + span)
-        let lower = max(0.06, lastCursor.y - span)
-        let y1 = up ? upper : lower
-        let y2 = up ? lower : upper
-        ble.send(action: ACT_SWIPE, x1: x, y1: y1, x2: x, y2: y2)
     }
 
     @objc private func moreTapped(_ sender: UIButton) {
@@ -780,32 +853,7 @@ class ViewController: UIViewController {
         UIView.animate(withDuration: 0.18) { v.backgroundColor = c }
     }
 
-    // MARK: - 触控框：移动光标 + 点击 + 拖动（无长按）
-    private func pointInPad(_ p: CGPoint) -> CGPoint? {
-        let r = pad.convert(pad.bounds, to: view)
-        return r.contains(p) ? p : nil
-    }
-
-    private func pointInScrollStrip(_ p: CGPoint) -> Bool {
-        let r = scrollStrip.convert(scrollStrip.bounds, to: view)
-        return r.contains(p)
-    }
-
-    /// 屏幕坐标 → 目标屏幕归一化坐标
-    private func normalize(_ p: CGPoint) -> (CGFloat, CGFloat) {
-        let r = pad.convert(pad.bounds, to: view)
-        let nx = (p.x - r.minX) / r.width
-        let ny = (p.y - r.minY) / r.height
-        return (max(0, min(1, nx)), max(0, min(1, ny)))
-    }
-
-    private func moveCursor(to p: CGPoint) {
-        cursorView.alpha = 1
-        let local = pad.convert(p, from: view)
-        cursorView.center = local
-        lastCursor = normalize(p)
-    }
-
+    // MARK: - 坐标发送
     private func sendCursorMove() {
         ble.send(action: ACT_MOVE,
                  x1: lastCursor.x, y1: lastCursor.y,
@@ -816,59 +864,6 @@ class ViewController: UIViewController {
         ble.send(action: action,
                  x1: lastCursor.x, y1: lastCursor.y,
                  x2: lastCursor.x, y2: lastCursor.y)
-    }
-
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let p = touches.first?.location(in: view) else { return }
-        if scrollTouchStarted || scrollPanActive || pointInScrollStrip(p) {
-            scrollTouchStarted = true
-            return
-        }
-        guard pointInPad(p) != nil else { return }
-        touchStart = p
-        moveCursor(to: p)
-        sendCursorMove()
-    }
-
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let p = touches.first?.location(in: view) else { return }
-        if scrollTouchStarted || scrollPanActive { return }
-        guard pointInPad(p) != nil else { return }
-        moveCursor(to: p)
-        sendCursorMove()
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let p = touches.first?.location(in: view) else { return }
-        if scrollTouchStarted || scrollPanActive {
-            scrollTouchStarted = false
-            scrollPanActive = false
-            return
-        }
-        if pointInPad(p) != nil {
-            moveCursor(to: p)
-        }
-
-        let dist = hypot(p.x - touchStart.x, p.y - touchStart.y)
-        if dist < 12 {
-            // 轻点：在当前光标位置点击
-            sendActionAtCursor(ACT_CLICK)
-        } else {
-            // 拖动：从起点到终点滑动；不触发长按
-            let (sx, sy) = normalize(touchStart)
-            let (ex, ey) = normalize(p)
-            ble.send(action: ACT_SWIPE, x1: sx, y1: sy, x2: ex, y2: ey)
-        }
-        sendCursorMove()
-    }
-
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if scrollTouchStarted || scrollPanActive {
-            scrollTouchStarted = false
-            scrollPanActive = false
-            return
-        }
-        sendCursorMove()
     }
 }
 

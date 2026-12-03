@@ -85,6 +85,7 @@ class ViewController: UIViewController {
     // MARK: - 滚轮状态
     private let scrollSpeedKey = "bletouchpad.scrollSpeed"
     private var scrollPanActive = false
+    private var activeScrollPan: UIPanGestureRecognizer?
     private var scrollAccum: CGFloat = 0
     private var lastScrollY: CGFloat = 0
     private var lastScrollSendTime: TimeInterval = 0
@@ -516,7 +517,21 @@ class ViewController: UIViewController {
         scrollTrack.isHidden = !expanded
         scrollThumb.isHidden = !expanded
         scrollHeight.constant = expanded ? 260 : 48
-        UIView.animate(withDuration: 0.18) { self.view.layoutIfNeeded() }
+        UIView.animate(withDuration: 0.18, animations: {
+            self.view.layoutIfNeeded()
+        }) { _ in
+            // 展开动画结束后轨道尺寸才稳定；若用户一直按住，补算一次滑块位置，
+            // 避免快速拖到边缘后因动画期间没有新的 changed 事件而停在中间。
+            if expanded, self.scrollPanActive, let pan = self.activeScrollPan {
+                self.updateScrollThumb(to: pan.location(in: self.scrollTrack))
+            }
+        }
+    }
+
+    private func updateScrollThumb(to locationInTrack: CGPoint) {
+        let maxThumbY = max(0, (scrollTrack.bounds.height - scrollThumb.bounds.height) / 2)
+        let y = max(-maxThumbY, min(maxThumbY, locationInTrack.y - scrollTrack.bounds.midY))
+        scrollThumb.transform = CGAffineTransform(translationX: 0, y: y)
     }
 
     @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
@@ -524,18 +539,14 @@ class ViewController: UIViewController {
         case .began:
             setScrollExpanded(true)
             scrollPanActive = true
+            activeScrollPan = gr
             lastScrollY = 0
             scrollAccum = 0
         case .changed:
             let t = gr.translation(in: scrollStrip)
             scrollAccum += t.y - lastScrollY
             lastScrollY = t.y
-            // 滑块按手指在轨道中的实际位置移动，范围随展开后的轨道高度动态计算；
-            // 不再硬编码 ±30pt，保证能拖到轨道顶端和底部。
-            let loc = gr.location(in: scrollTrack)
-            let maxThumbY = max(0, (scrollTrack.bounds.height - scrollThumb.bounds.height) / 2)
-            let thumbY = max(-maxThumbY, min(maxThumbY, loc.y - scrollTrack.bounds.midY))
-            scrollThumb.transform = CGAffineTransform(translationX: 0, y: thumbY)
+            updateScrollThumb(to: gr.location(in: scrollTrack))
             let now = Date().timeIntervalSince1970
             if abs(scrollAccum) >= scrollThreshold && now - lastScrollSendTime > scrollInterval {
                 sendScrollSwipe(up: scrollAccum < 0)
@@ -549,6 +560,7 @@ class ViewController: UIViewController {
                 lastScrollSendTime = now
             }
             scrollPanActive = false
+            activeScrollPan = nil
             scrollAccum = 0
             lastScrollY = 0
             scrollThumb.transform = .identity

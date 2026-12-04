@@ -3,9 +3,10 @@ import QuartzCore
 
 /// iPhone 端：竖屏版。
 /// 摇杆居中放大（接近全屏宽），只移动目标端圆点，本身不点击。
-/// 点击按钮在摇杆下方居中（两按钮宽）；滚轮在点击右侧靠边，默认收缩成按钮，
-/// 按住时以中心为轴展开 260pt，松手收回。滚轮不触发点击/移动光标。
-/// 按住「点击」+ 推摇杆 = 拖动；「点击」单独长按 5 秒 = 长按。
+/// 点击按钮在摇杆下方靠左；滚轮在屏幕中下方，默认收缩成一个按钮，
+/// 按住时以中心为轴展开成四向等长十字轨道，松手收回；交叉处无边框、无箭头。
+/// 十字轨道：上下滑 = 目标端页面滚动；左右滑 = 目标端光标位置水平滑动。
+/// 按住「点击」+ 推摇杆 = 连续拖动；「点击」单独长按 5 秒 = 长按。
 class ViewController: UIViewController {
 
     // MARK: - 动作码（与安卓端一致）
@@ -20,6 +21,9 @@ class ViewController: UIViewController {
     private let ACT_SCREEN_ON: UInt8  = 8
     private let ACT_VOL_UP: UInt8     = 9
     private let ACT_VOL_DOWN: UInt8   = 10
+    private let ACT_DRAG_BEGIN: UInt8 = 11
+    private let ACT_DRAG_MOVE: UInt8  = 12
+    private let ACT_DRAG_END: UInt8   = 13
 
     private let TAP_BUTTON: UInt8 = 254
     private let LONG_PRESS_SECONDS: TimeInterval = 5.0
@@ -44,10 +48,13 @@ class ViewController: UIViewController {
     private var tapInnerButton: UIButton!
 
     private let scrollStrip = UIView()
-    private let scrollTrack = UIView()
+    private let scrollTrackH = UIView()
+    private let scrollTrackV = UIView()
     private let scrollThumb = UIView()
     private let scrollGlyph = UILabel()
+    private let crossLayer = CAShapeLayer()
     private var scrollHeight: NSLayoutConstraint!
+    private var scrollWidth: NSLayoutConstraint!
 
     private let buttonStack = UIStackView()
     private let morePanel = UIView()
@@ -81,12 +88,15 @@ class ViewController: UIViewController {
     private var dragUsedWhileHeld = false
     private var longPressTimer: Timer?
     private var lastDragSendTime: TimeInterval = 0
+    private var dragActive = false
 
     // MARK: - 滚轮状态
     private let scrollSpeedKey = "bletouchpad.scrollSpeed"
     private var scrollPanActive = false
     private var activeScrollPan: UIPanGestureRecognizer?
-    private var scrollAccum: CGFloat = 0
+    private var scrollAccumX: CGFloat = 0
+    private var scrollAccumY: CGFloat = 0
+    private var lastScrollX: CGFloat = 0
     private var lastScrollY: CGFloat = 0
     private var lastScrollSendTime: TimeInterval = 0
 
@@ -115,7 +125,7 @@ class ViewController: UIViewController {
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=PORTRAIT_V19 fix=SCROLL_THUMB_RANGE_V192")
+        print("[BLETouchpad] layout=CROSS_SCROLL_V110 fix=DRAG_CONTINUE_V110")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -129,6 +139,38 @@ class ViewController: UIViewController {
         joystickBase.layer.cornerRadius = joystickBase.bounds.width / 2
         joystickRing.layer.cornerRadius = joystickRing.bounds.width / 2
         joystickKnob.layer.cornerRadius = joystickKnob.bounds.width / 2
+        updateCrossShape()
+    }
+
+    /// 用一条闭合路径画十字外轮廓：单一描边，交叉处自然没有内部边框。
+    /// 收起时退化为圆角小方块，展开时横臂竖臂等长。
+    private func updateCrossShape() {
+        let b = scrollStrip.bounds
+        guard b.width > 1, b.height > 1 else { return }
+        crossLayer.frame = b
+        let path: UIBezierPath
+        if b.width < 80 {
+            path = UIBezierPath(roundedRect: b, cornerRadius: 10)
+        } else {
+            let a: CGFloat = 24
+            let cx = b.midX, cy = b.midY
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: cx - a, y: 0))
+            p.addLine(to: CGPoint(x: cx + a, y: 0))
+            p.addLine(to: CGPoint(x: cx + a, y: cy - a))
+            p.addLine(to: CGPoint(x: b.width, y: cy - a))
+            p.addLine(to: CGPoint(x: b.width, y: cy + a))
+            p.addLine(to: CGPoint(x: cx + a, y: cy + a))
+            p.addLine(to: CGPoint(x: cx + a, y: b.height))
+            p.addLine(to: CGPoint(x: cx - a, y: b.height))
+            p.addLine(to: CGPoint(x: cx - a, y: cy + a))
+            p.addLine(to: CGPoint(x: 0, y: cy + a))
+            p.addLine(to: CGPoint(x: 0, y: cy - a))
+            p.addLine(to: CGPoint(x: cx - a, y: cy - a))
+            p.close()
+            path = p
+        }
+        crossLayer.path = path.cgPath
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -346,13 +388,20 @@ class ViewController: UIViewController {
             joystickPanActive = true
             if clickButtonHeld {
                 dragUsedWhileHeld = true
+                dragActive = true
                 longPressTimer?.invalidate()
+                // 通知安卓开始一个「按住不放」的连续 stroke
+                ble.send(action: ACT_DRAG_BEGIN,
+                         x1: lastCursor.x, y1: lastCursor.y,
+                         x2: lastCursor.x, y2: lastCursor.y)
+                lastDragSendTime = Date().timeIntervalSince1970
             }
             updateKnob()
             startJoystickLoop()
         case .changed:
             updateKnob()
         case .ended, .cancelled, .failed:
+            finishDrag()
             joystickPanActive = false
             joystickValue = .zero
             UIView.animate(withDuration: 0.18) { self.joystickKnob.transform = .identity }
@@ -382,22 +431,29 @@ class ViewController: UIViewController {
         lastTickTime = link.timestamp
         guard abs(joystickValue.x) > 0.02 || abs(joystickValue.y) > 0.02 else { return }
 
-        let prev = lastCursor
         let speed = joystickMoveSpeed
         lastCursor.x = max(0, min(1, lastCursor.x + joystickValue.x * speed * CGFloat(dt)))
         lastCursor.y = max(0, min(1, lastCursor.y - joystickValue.y * speed * CGFloat(dt)))
 
-        if dragUsedWhileHeld {
+        // 圆点始终只由 ACT_MOVE 更新；拖动时不再发增量小 SWIPE，
+        // 避免多个短手势互相取消，也避免圆点在起点/终点之间来回跳。
+        sendCursorMove()
+        if dragActive {
             let now = Date().timeIntervalSince1970
-            let moved = hypot(lastCursor.x - prev.x, lastCursor.y - prev.y)
-            if moved > 0.004 && now - lastDragSendTime > 0.08 {
-                ble.send(action: ACT_SWIPE, x1: prev.x, y1: prev.y,
+            if now - lastDragSendTime > 0.09 {
+                ble.send(action: ACT_DRAG_MOVE, x1: 0, y1: 0,
                          x2: lastCursor.x, y2: lastCursor.y)
                 lastDragSendTime = now
             }
-        } else {
-            sendCursorMove()
         }
+    }
+
+    /// 结束拖动：通知安卓把最后一个 stroke 收尾（willContinue=false）。
+    private func finishDrag() {
+        guard dragActive else { return }
+        dragActive = false
+        ble.send(action: ACT_DRAG_END, x1: 0, y1: 0,
+                 x2: lastCursor.x, y2: lastCursor.y)
     }
 
     // MARK: - 点击按钮（单击 / 5 秒长按）
@@ -419,7 +475,8 @@ class ViewController: UIViewController {
             b.trailingAnchor.constraint(equalTo: tapButton.trailingAnchor),
             b.topAnchor.constraint(equalTo: tapButton.topAnchor),
             b.bottomAnchor.constraint(equalTo: tapButton.bottomAnchor),
-            tapButton.centerXAnchor.constraint(equalTo: actionRow.centerXAnchor),
+            // 点击按钮靠左移，给中间的十字轨道让出位置
+            tapButton.leadingAnchor.constraint(equalTo: actionRow.leadingAnchor, constant: 8),
             tapButton.centerYAnchor.constraint(equalTo: actionRow.centerYAnchor),
             tapButton.widthAnchor.constraint(equalToConstant: 100),
             tapButton.heightAnchor.constraint(equalToConstant: 48)
@@ -430,6 +487,7 @@ class ViewController: UIViewController {
         clickButtonHeld = true
         longPressFired = false
         dragUsedWhileHeld = false
+        dragActive = false
         longPressTimer?.invalidate()
         longPressTimer = Timer.scheduledTimer(withTimeInterval: LONG_PRESS_SECONDS,
                                               repeats: false) { [weak self] _ in
@@ -442,6 +500,7 @@ class ViewController: UIViewController {
 
     @objc private func clickButtonUp() {
         longPressTimer?.invalidate()
+        finishDrag()
         if clickButtonHeld && !longPressFired && !dragUsedWhileHeld {
             sendActionAtCursor(ACT_CLICK)
             flash(tapButton)
@@ -453,30 +512,42 @@ class ViewController: UIViewController {
 
     @objc private func clickButtonCancel() {
         longPressTimer?.invalidate()
+        finishDrag()
         clickButtonHeld = false
         longPressFired = false
         dragUsedWhileHeld = false
     }
 
-    // MARK: - 滚轮条（默认收缩，按住以中心为轴展开）
+    // MARK: - 滚轮（四向等长十字轨道）
     private func setupScrollStrip() {
-        scrollStrip.backgroundColor = UIColor(red: 0.05, green: 0.13, blue: 0.22, alpha: 1.0)
-        scrollStrip.layer.borderWidth = 1.5
-        scrollStrip.layer.borderColor = theme.cgColor
-        scrollStrip.layer.cornerRadius = 10
+        scrollStrip.backgroundColor = .clear
         scrollStrip.clipsToBounds = false
         scrollStrip.isUserInteractionEnabled = true
         scrollStrip.translatesAutoresizingMaskIntoConstraints = false
-        actionRow.addSubview(scrollStrip)
 
-        scrollTrack.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
-        scrollTrack.layer.cornerRadius = 6
-        scrollTrack.isHidden = true
-        scrollTrack.translatesAutoresizingMaskIntoConstraints = false
-        scrollStrip.addSubview(scrollTrack)
+        // 一条闭合路径描边：交叉处自然没有内部边框，也不需要方向箭头
+        crossLayer.fillColor = UIColor(red: 0.05, green: 0.13, blue: 0.22, alpha: 1.0).cgColor
+        crossLayer.strokeColor = theme.cgColor
+        crossLayer.lineWidth = 1.5
+        scrollStrip.layer.addSublayer(crossLayer)
+
+        // 直接挂在 view 上，展开后整条十字都能接收触摸，不受 actionRow 高度限制
+        view.addSubview(scrollStrip)
+
+        scrollTrackH.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
+        scrollTrackH.layer.cornerRadius = 6
+        scrollTrackH.isHidden = true
+        scrollTrackH.translatesAutoresizingMaskIntoConstraints = false
+        scrollStrip.addSubview(scrollTrackH)
+
+        scrollTrackV.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
+        scrollTrackV.layer.cornerRadius = 6
+        scrollTrackV.isHidden = true
+        scrollTrackV.translatesAutoresizingMaskIntoConstraints = false
+        scrollStrip.addSubview(scrollTrackV)
 
         scrollThumb.backgroundColor = theme
-        scrollThumb.layer.cornerRadius = 10
+        scrollThumb.layer.cornerRadius = 9
         scrollThumb.isHidden = true
         scrollThumb.translatesAutoresizingMaskIntoConstraints = false
         scrollStrip.addSubview(scrollThumb)
@@ -488,20 +559,26 @@ class ViewController: UIViewController {
         scrollGlyph.translatesAutoresizingMaskIntoConstraints = false
         scrollStrip.addSubview(scrollGlyph)
 
+        scrollWidth = scrollStrip.widthAnchor.constraint(equalToConstant: 48)
         scrollHeight = scrollStrip.heightAnchor.constraint(equalToConstant: 48)
         NSLayoutConstraint.activate([
-            scrollStrip.trailingAnchor.constraint(equalTo: actionRow.trailingAnchor),
-            scrollStrip.centerYAnchor.constraint(equalTo: actionRow.centerYAnchor),
-            scrollStrip.widthAnchor.constraint(equalToConstant: 48),
+            scrollStrip.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            // 收起按钮比上一版上移，展开后下沿也不会压到底部按钮
+            scrollStrip.centerYAnchor.constraint(equalTo: actionRow.centerYAnchor, constant: 60),
+            scrollWidth,
             scrollHeight,
-            scrollTrack.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
-            scrollTrack.topAnchor.constraint(equalTo: scrollStrip.topAnchor, constant: 20),
-            scrollTrack.bottomAnchor.constraint(equalTo: scrollStrip.bottomAnchor, constant: -20),
-            scrollTrack.widthAnchor.constraint(equalToConstant: 10),
+            scrollTrackH.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
+            scrollTrackH.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor),
+            scrollTrackH.widthAnchor.constraint(equalTo: scrollStrip.widthAnchor, constant: -16),
+            scrollTrackH.heightAnchor.constraint(equalToConstant: 12),
+            scrollTrackV.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
+            scrollTrackV.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor),
+            scrollTrackV.widthAnchor.constraint(equalToConstant: 12),
+            scrollTrackV.heightAnchor.constraint(equalTo: scrollStrip.heightAnchor, constant: -16),
             scrollThumb.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
             scrollThumb.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor),
-            scrollThumb.widthAnchor.constraint(equalToConstant: 18),
-            scrollThumb.heightAnchor.constraint(equalToConstant: 34),
+            scrollThumb.widthAnchor.constraint(equalToConstant: 28),
+            scrollThumb.heightAnchor.constraint(equalToConstant: 28),
             scrollGlyph.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
             scrollGlyph.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor)
         ])
@@ -514,24 +591,42 @@ class ViewController: UIViewController {
 
     private func setScrollExpanded(_ expanded: Bool) {
         scrollGlyph.isHidden = expanded
-        scrollTrack.isHidden = !expanded
+        scrollTrackH.isHidden = !expanded
+        scrollTrackV.isHidden = !expanded
         scrollThumb.isHidden = !expanded
-        scrollHeight.constant = expanded ? 260 : 48
+        // 横臂与竖臂严格等长；按屏幕空间自适应，保证不压到底部按钮
+        let size: CGFloat
+        if expanded {
+            let centerY = scrollStrip.center.y
+            let bottomRoom = buttonStack.frame.minY - 16 - centerY
+            size = max(120, min(260, view.bounds.width - 32, bottomRoom * 2))
+        } else {
+            size = 48
+        }
+        scrollWidth.constant = size
+        scrollHeight.constant = size
         UIView.animate(withDuration: 0.18, animations: {
             self.view.layoutIfNeeded()
         }) { _ in
-            // 展开动画结束后轨道尺寸才稳定；若用户一直按住，补算一次滑块位置，
-            // 避免快速拖到边缘后因动画期间没有新的 changed 事件而停在中间。
+            // 展开动画结束后轨道尺寸才稳定；若用户一直按住，补算一次滑块位置
             if expanded, self.scrollPanActive, let pan = self.activeScrollPan {
-                self.updateScrollThumb(to: pan.location(in: self.scrollTrack))
+                self.updateScrollThumb(to: pan.location(in: self.scrollStrip))
             }
         }
     }
 
-    private func updateScrollThumb(to locationInTrack: CGPoint) {
-        let maxThumbY = max(0, (scrollTrack.bounds.height - scrollThumb.bounds.height) / 2)
-        let y = max(-maxThumbY, min(maxThumbY, locationInTrack.y - scrollTrack.bounds.midY))
-        scrollThumb.transform = CGAffineTransform(translationX: 0, y: y)
+    /// 滑块只沿位移较大的那根轴移动，四向可达且不会跑到十字外的空白区。
+    private func updateScrollThumb(to locationInStrip: CGPoint) {
+        let b = scrollStrip.bounds
+        let halfArm: CGFloat = 24
+        let maxX = max(0, b.width / 2 - halfArm)
+        let maxY = max(0, b.height / 2 - halfArm)
+        var dx = locationInStrip.x - b.midX
+        var dy = locationInStrip.y - b.midY
+        if abs(dx) >= abs(dy) { dy = 0 } else { dx = 0 }
+        dx = max(-maxX, min(maxX, dx))
+        dy = max(-maxY, min(maxY, dy))
+        scrollThumb.transform = CGAffineTransform(translationX: dx, y: dy)
     }
 
     @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
@@ -540,28 +635,49 @@ class ViewController: UIViewController {
             setScrollExpanded(true)
             scrollPanActive = true
             activeScrollPan = gr
-            lastScrollY = 0
-            scrollAccum = 0
-        case .changed:
-            let t = gr.translation(in: scrollStrip)
-            scrollAccum += t.y - lastScrollY
+            // 位移用 view 坐标系累积，不受展开动画改变 bounds 的影响
+            let t = gr.translation(in: view)
+            lastScrollX = t.x
             lastScrollY = t.y
-            updateScrollThumb(to: gr.location(in: scrollTrack))
+            scrollAccumX = 0
+            scrollAccumY = 0
+        case .changed:
+            let t = gr.translation(in: view)
+            let dx = t.x - lastScrollX
+            let dy = t.y - lastScrollY
+            lastScrollX = t.x
+            lastScrollY = t.y
+            updateScrollThumb(to: gr.location(in: scrollStrip))
             let now = Date().timeIntervalSince1970
-            if abs(scrollAccum) >= scrollThreshold && now - lastScrollSendTime > scrollInterval {
-                sendScrollSwipe(up: scrollAccum < 0)
-                scrollAccum = 0
-                lastScrollSendTime = now
+            if abs(dy) >= abs(dx) {
+                scrollAccumY += dy
+                scrollAccumX = 0
+                if abs(scrollAccumY) >= scrollThreshold && now - lastScrollSendTime > scrollInterval {
+                    sendScrollSwipe(up: scrollAccumY < 0)
+                    scrollAccumY = 0
+                    lastScrollSendTime = now
+                }
+            } else {
+                scrollAccumX += dx
+                scrollAccumY = 0
+                if abs(scrollAccumX) >= scrollThreshold && now - lastScrollSendTime > scrollInterval {
+                    sendHorizontalSwipe(left: scrollAccumX < 0)
+                    scrollAccumX = 0
+                    lastScrollSendTime = now
+                }
             }
         case .ended, .cancelled, .failed:
             let now = Date().timeIntervalSince1970
-            if abs(scrollAccum) >= scrollThreshold * 0.5 && now - lastScrollSendTime > 0.15 {
-                sendScrollSwipe(up: scrollAccum < 0)
-                lastScrollSendTime = now
+            if abs(scrollAccumY) >= scrollThreshold * 0.5 && now - lastScrollSendTime > 0.15 {
+                sendScrollSwipe(up: scrollAccumY < 0)
+            } else if abs(scrollAccumX) >= scrollThreshold * 0.5 && now - lastScrollSendTime > 0.15 {
+                sendHorizontalSwipe(left: scrollAccumX < 0)
             }
             scrollPanActive = false
             activeScrollPan = nil
-            scrollAccum = 0
+            scrollAccumX = 0
+            scrollAccumY = 0
+            lastScrollX = 0
             lastScrollY = 0
             scrollThumb.transform = .identity
             setScrollExpanded(false)
@@ -576,6 +692,16 @@ class ViewController: UIViewController {
         let lower = max(0.06, lastCursor.y - span)
         ble.send(action: ACT_SWIPE, x1: x, y1: up ? upper : lower,
                  x2: x, y2: up ? lower : upper)
+    }
+
+    /// 左右滑：以当前光标位置为中心，在目标端做一次水平滑动（x 变化、y 不变）。
+    private func sendHorizontalSwipe(left: Bool) {
+        let y = lastCursor.y
+        let span = scrollSpan
+        let l = max(0.06, lastCursor.x - span)
+        let r = min(0.94, lastCursor.x + span)
+        ble.send(action: ACT_SWIPE, x1: left ? r : l, y1: y,
+                 x2: left ? l : r, y2: y)
     }
 
     // MARK: - 更多面板

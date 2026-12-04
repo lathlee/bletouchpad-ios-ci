@@ -1,10 +1,31 @@
 import UIKit
 import QuartzCore
 
+/// 滚轮按钮：把触摸开始/结束立即回调给 ViewController。
+/// 与 pan 手势识别器配合时设置 delaysTouchesBegan=false / cancelsTouchesInView=false，
+/// 保证手指一碰下就展开、一离屏就收起。
+private final class ScrollStripView: UIView {
+    var onTouchBegan: (() -> Void)?
+    var onTouchEnded: (() -> Void)?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        onTouchBegan?()
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        onTouchEnded?()
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        onTouchEnded?()
+    }
+}
+
 /// iPhone 端：竖屏版。
 /// 摇杆居中放大（接近全屏宽），只移动目标端圆点，本身不点击。
 /// 点击按钮在摇杆下方靠左；滚轮在屏幕中下方，默认收缩成一个按钮，
-/// 点按以中心为轴展开成四向等长十字轨道，再点一次收回；交叉处无边框、无箭头，外轮廓圆角。
+/// 手指触碰按钮即从按钮位置向四向伸出十字轨道，离屏自动收起；交叉处无边框、无箭头，外轮廓圆角。
 /// 十字轨道：上下滑 = 目标端页面滚动；左右滑 = 目标端光标位置水平滑动。
 /// 按住「点击」+ 推摇杆 = 连续拖动；「点击」单独长按 5 秒 = 长按。
 class ViewController: UIViewController {
@@ -47,7 +68,9 @@ class ViewController: UIViewController {
     private let tapButton: UIButton = UIButton(type: .system)
     private var tapInnerButton: UIButton!
 
-    private let scrollStrip = UIView()
+    private let scrollStrip = ScrollStripView()
+    private let scrollTrackContainer = UIView()
+    private let scrollButtonShape = CAShapeLayer()
     private let scrollTrackH = UIView()
     private let scrollTrackV = UIView()
     private let scrollThumb = UIView()
@@ -55,6 +78,7 @@ class ViewController: UIViewController {
     private let crossLayer = CAShapeLayer()
     private var scrollHeight: NSLayoutConstraint!
     private var scrollWidth: NSLayoutConstraint!
+    private var scrollExpandedSize: CGFloat = 48
 
     private let buttonStack = UIStackView()
     private let morePanel = UIView()
@@ -119,7 +143,7 @@ class ViewController: UIViewController {
         }
         set { UserDefaults.standard.set(Float(newValue), forKey: scrollSpeedKey) }
     }
-    private var scrollSpan: CGFloat { 0.08 + scrollSpeed * 0.52 }
+    private var scrollSpan: CGFloat { 0.20 + scrollSpeed * 0.70 }
     private var scrollThreshold: CGFloat { 48 - scrollSpeed * 24 }
     private var scrollInterval: TimeInterval { 0.42 - scrollSpeed * 0.20 }
 
@@ -143,12 +167,16 @@ class ViewController: UIViewController {
         }
         set { UserDefaults.standard.set(Float(newValue), forKey: joystickSpeedKey) }
     }
-    private var joystickMoveSpeed: CGFloat { 0.55 * (0.5 + joystickSpeed * 1.5) }
+    private var joystickMoveSpeed: CGFloat {
+        let multiplier = 0.5 + joystickSpeed * 1.5
+        // 高档位用平方曲线，2.0× 时每帧增量达到默认 4 倍，避免 BLE 帧率限制下「看起来没加速」。
+        return 0.55 * multiplier * multiplier
+    }
 
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=CROSS_TAP_ROUNDED_V111 fix=DRAG_CONTINUE_V110")
+        print("[BLETouchpad] layout=CROSS_SPREAD_ON_TOUCH_V112 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -162,13 +190,44 @@ class ViewController: UIViewController {
         joystickBase.layer.cornerRadius = joystickBase.bounds.width / 2
         joystickRing.layer.cornerRadius = joystickRing.bounds.width / 2
         joystickKnob.layer.cornerRadius = joystickKnob.bounds.width / 2
+        updateScrollTrackSizeIfNeeded()
         updateCrossShape()
+    }
+
+    /// 轨道容器始终保持「四按钮总宽」的大尺寸，只用 transform 从中心 48pt 按钮缩放伸出。
+    private func updateScrollTrackSizeIfNeeded() {
+        guard scrollWidth != nil, scrollHeight != nil else { return }
+        let buttonsWidth = buttonStack.bounds.width > 0 ? buttonStack.bounds.width : view.bounds.width - 32
+        let size = max(120, min(buttonsWidth, view.bounds.width - 32))
+        guard abs(scrollExpandedSize - size) > 0.5 else { return }
+        scrollExpandedSize = size
+        scrollWidth.constant = size
+        scrollHeight.constant = size
+        updateScrollTransform(animated: false)
+    }
+
+    private func updateScrollTransform(animated: Bool) {
+        if scrollExpanded { scrollTrackContainer.isHidden = false }
+        let scale = scrollExpanded ? 1.0 : 48.0 / scrollExpandedSize
+        let changes = {
+            self.scrollTrackContainer.transform = CGAffineTransform(scaleX: scale, y: scale)
+            self.scrollTrackContainer.alpha = self.scrollExpanded ? 1 : 0
+            self.scrollButtonShape.opacity = self.scrollExpanded ? 0 : 1
+        }
+        if animated {
+            UIView.animate(withDuration: 0.16, animations: changes) { _ in
+                if !self.scrollExpanded { self.scrollTrackContainer.isHidden = true }
+            }
+        } else {
+            changes()
+            self.scrollTrackContainer.isHidden = !scrollExpanded
+        }
     }
 
     /// 用一条闭合路径画十字外轮廓：单一描边，交叉处自然没有内部边框。
     /// 收起时退化为圆角小方块，展开时横臂竖臂等长。
     private func updateCrossShape() {
-        let b = scrollStrip.bounds
+        let b = scrollTrackContainer.bounds
         guard b.width > 1, b.height > 1 else { return }
         crossLayer.frame = b
         let path: UIBezierPath
@@ -581,32 +640,48 @@ class ViewController: UIViewController {
         scrollStrip.isUserInteractionEnabled = true
         scrollStrip.translatesAutoresizingMaskIntoConstraints = false
 
+        // 固定的 48pt 按钮底板：展开时淡出，收起时显示。
+        scrollButtonShape.frame = CGRect(x: 0, y: 0, width: 48, height: 48)
+        scrollButtonShape.fillColor = UIColor(red: 0.05, green: 0.13, blue: 0.22, alpha: 1.0).cgColor
+        scrollButtonShape.strokeColor = theme.cgColor
+        scrollButtonShape.lineWidth = 1.5
+        scrollButtonShape.path = UIBezierPath(roundedRect: CGRect(x: 0.75, y: 0.75, width: 46.5, height: 46.5), cornerRadius: 10).cgPath
+        scrollStrip.layer.addSublayer(scrollButtonShape)
+
+        // 直接挂在 view 上，展开后整条十字都能接收触摸，不受 actionRow 高度限制
+        view.addSubview(scrollStrip)
+
+        // 独立的大尺寸轨道容器：始终以按钮中心为中心，收起时缩到 48pt。
+        scrollTrackContainer.backgroundColor = .clear
+        scrollTrackContainer.clipsToBounds = false
+        scrollTrackContainer.isUserInteractionEnabled = true
+        scrollTrackContainer.translatesAutoresizingMaskIntoConstraints = false
+        scrollTrackContainer.isHidden = true
+        scrollStrip.addSubview(scrollTrackContainer)
+
         // 一条闭合路径描边：交叉处自然没有内部边框，也不需要方向箭头
         crossLayer.fillColor = UIColor(red: 0.05, green: 0.13, blue: 0.22, alpha: 1.0).cgColor
         crossLayer.strokeColor = theme.cgColor
         crossLayer.lineWidth = 1.5
-        scrollStrip.layer.addSublayer(crossLayer)
-
-        // 直接挂在 view 上，展开后整条十字都能接收触摸，不受 actionRow 高度限制
-        view.addSubview(scrollStrip)
+        scrollTrackContainer.layer.addSublayer(crossLayer)
 
         scrollTrackH.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
         scrollTrackH.layer.cornerRadius = 6
         scrollTrackH.isHidden = true
         scrollTrackH.translatesAutoresizingMaskIntoConstraints = false
-        scrollStrip.addSubview(scrollTrackH)
+        scrollTrackContainer.addSubview(scrollTrackH)
 
         scrollTrackV.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
         scrollTrackV.layer.cornerRadius = 6
         scrollTrackV.isHidden = true
         scrollTrackV.translatesAutoresizingMaskIntoConstraints = false
-        scrollStrip.addSubview(scrollTrackV)
+        scrollTrackContainer.addSubview(scrollTrackV)
 
         scrollThumb.backgroundColor = theme
         scrollThumb.layer.cornerRadius = 9
         scrollThumb.isHidden = true
         scrollThumb.translatesAutoresizingMaskIntoConstraints = false
-        scrollStrip.addSubview(scrollThumb)
+        scrollTrackContainer.addSubview(scrollThumb)
 
         scrollGlyph.text = "滚轮"
         scrollGlyph.textColor = theme
@@ -615,42 +690,47 @@ class ViewController: UIViewController {
         scrollGlyph.translatesAutoresizingMaskIntoConstraints = false
         scrollStrip.addSubview(scrollGlyph)
 
-        scrollWidth = scrollStrip.widthAnchor.constraint(equalToConstant: 48)
-        scrollHeight = scrollStrip.heightAnchor.constraint(equalToConstant: 48)
+        scrollWidth = scrollTrackContainer.widthAnchor.constraint(equalToConstant: 48)
+        scrollHeight = scrollTrackContainer.heightAnchor.constraint(equalToConstant: 48)
         NSLayoutConstraint.activate([
             scrollStrip.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            // 收起按钮上移给底部导航留空间；展开后横纵等长，宽度与四按钮总宽对齐
+            // 固定按钮位置；展开轨道以这个中心向四向伸出
             scrollStrip.centerYAnchor.constraint(equalTo: actionRow.centerYAnchor, constant: 60),
+            scrollStrip.widthAnchor.constraint(equalToConstant: 48),
+            scrollStrip.heightAnchor.constraint(equalToConstant: 48),
+            scrollTrackContainer.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
+            scrollTrackContainer.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor),
             scrollWidth,
             scrollHeight,
-            scrollTrackH.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
-            scrollTrackH.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor),
-            scrollTrackH.widthAnchor.constraint(equalTo: scrollStrip.widthAnchor, constant: -16),
+            scrollTrackH.centerXAnchor.constraint(equalTo: scrollTrackContainer.centerXAnchor),
+            scrollTrackH.centerYAnchor.constraint(equalTo: scrollTrackContainer.centerYAnchor),
+            scrollTrackH.widthAnchor.constraint(equalTo: scrollTrackContainer.widthAnchor, constant: -16),
             scrollTrackH.heightAnchor.constraint(equalToConstant: 12),
-            scrollTrackV.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
-            scrollTrackV.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor),
+            scrollTrackV.centerXAnchor.constraint(equalTo: scrollTrackContainer.centerXAnchor),
+            scrollTrackV.centerYAnchor.constraint(equalTo: scrollTrackContainer.centerYAnchor),
             scrollTrackV.widthAnchor.constraint(equalToConstant: 12),
-            scrollTrackV.heightAnchor.constraint(equalTo: scrollStrip.heightAnchor, constant: -16),
-            scrollThumb.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
-            scrollThumb.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor),
+            scrollTrackV.heightAnchor.constraint(equalTo: scrollTrackContainer.heightAnchor, constant: -16),
+            scrollThumb.centerXAnchor.constraint(equalTo: scrollTrackContainer.centerXAnchor),
+            scrollThumb.centerYAnchor.constraint(equalTo: scrollTrackContainer.centerYAnchor),
             scrollThumb.widthAnchor.constraint(equalToConstant: 28),
             scrollThumb.heightAnchor.constraint(equalToConstant: 28),
             scrollGlyph.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
             scrollGlyph.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor)
         ])
 
-        let tap = UITapGestureRecognizer(target: self, action: #selector(scrollStripTapped(_:)))
-        tap.numberOfTapsRequired = 1
-        scrollStrip.addGestureRecognizer(tap)
+        scrollStrip.onTouchBegan = { [weak self] in
+            self?.setScrollExpanded(true)
+        }
+        scrollStrip.onTouchEnded = { [weak self] in
+            self?.setScrollExpanded(false)
+        }
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(scrollStripPanned(_:)))
         pan.minimumNumberOfTouches = 1
         pan.maximumNumberOfTouches = 1
+        pan.delaysTouchesBegan = false
+        pan.cancelsTouchesInView = false
         scrollStrip.addGestureRecognizer(pan)
-    }
-
-    @objc private func scrollStripTapped(_ gr: UITapGestureRecognizer) {
-        setScrollExpanded(!scrollExpanded)
     }
 
     private func setScrollExpanded(_ expanded: Bool) {
@@ -659,34 +739,19 @@ class ViewController: UIViewController {
         scrollTrackH.isHidden = !expanded
         scrollTrackV.isHidden = !expanded
         scrollThumb.isHidden = !expanded
-        let size: CGFloat
-        if expanded {
-            // 横向与底部四个按钮（含间距）总宽对齐，纵向严格等长。
-            let buttonsWidth = buttonStack.bounds.width > 0 ? buttonStack.bounds.width : view.bounds.width - 32
-            size = max(120, min(buttonsWidth, view.bounds.width - 32))
-        } else {
-            size = 48
+        if !expanded {
             scrollThumb.transform = .identity
             scrollPanActive = false
             activeScrollPan = nil
             scrollAccumX = 0
             scrollAccumY = 0
         }
-        scrollWidth.constant = size
-        scrollHeight.constant = size
-        UIView.animate(withDuration: 0.18, animations: {
-            self.view.layoutIfNeeded()
-        }) { _ in
-            // 自动展开并立即拖动时，动画结束后补算一次滑块位置。
-            if expanded, self.scrollPanActive, let pan = self.activeScrollPan {
-                self.updateScrollThumb(to: pan.location(in: self.scrollStrip))
-            }
-        }
+        updateScrollTransform(animated: true)
     }
 
     /// 滑块只沿位移较大的那根轴移动，四向可达且不会跑到十字外的空白区。
     private func updateScrollThumb(to locationInStrip: CGPoint) {
-        let b = scrollStrip.bounds
+        let b = scrollTrackContainer.bounds
         let halfArm: CGFloat = 24
         let maxX = max(0, b.width / 2 - halfArm)
         let maxY = max(0, b.height / 2 - halfArm)
@@ -701,7 +766,7 @@ class ViewController: UIViewController {
     @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
         switch gr.state {
         case .began:
-            if !scrollExpanded { setScrollExpanded(true) }
+            // 展开由 ScrollStripView.touchesBegan 立即触发，不等 pan 移动阈值。
             scrollPanActive = true
             activeScrollPan = gr
             // 位移用 view 坐标系累积，不受展开动画改变 bounds 的影响
@@ -716,7 +781,7 @@ class ViewController: UIViewController {
             let dy = t.y - lastScrollY
             lastScrollX = t.x
             lastScrollY = t.y
-            updateScrollThumb(to: gr.location(in: scrollStrip))
+            updateScrollThumb(to: gr.location(in: scrollTrackContainer))
             let now = Date().timeIntervalSince1970
             if abs(dy) >= abs(dx) {
                 scrollAccumY += dy
@@ -749,7 +814,7 @@ class ViewController: UIViewController {
             lastScrollX = 0
             lastScrollY = 0
             scrollThumb.transform = .identity
-            // 保持展开：由下一次点按收起，不再松手收回。
+            // 真正收起由 ScrollStripView 的 touchesEnded/touchesCancelled 负责。
         @unknown default: break
         }
     }
@@ -757,8 +822,8 @@ class ViewController: UIViewController {
     private func sendScrollSwipe(up: Bool) {
         let x = lastCursor.x
         let span = scrollSpan
-        let upper = min(0.94, lastCursor.y + span)
-        let lower = max(0.06, lastCursor.y - span)
+        let upper = min(0.98, lastCursor.y + span)
+        let lower = max(0.02, lastCursor.y - span)
         ble.send(action: ACT_SWIPE, x1: x, y1: up ? upper : lower,
                  x2: x, y2: up ? lower : upper)
     }
@@ -767,8 +832,8 @@ class ViewController: UIViewController {
     private func sendHorizontalSwipe(left: Bool) {
         let y = lastCursor.y
         let span = scrollSpan
-        let l = max(0.06, lastCursor.x - span)
-        let r = min(0.94, lastCursor.x + span)
+        let l = max(0.02, lastCursor.x - span)
+        let r = min(0.98, lastCursor.x + span)
         ble.send(action: ACT_SWIPE, x1: left ? r : l, y1: y,
                  x2: left ? l : r, y2: y)
     }

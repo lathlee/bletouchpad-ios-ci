@@ -4,7 +4,7 @@ import QuartzCore
 /// iPhone 端：竖屏版。
 /// 摇杆居中放大（接近全屏宽），只移动目标端圆点，本身不点击。
 /// 点击按钮在摇杆下方靠左；滚轮在屏幕中下方，默认收缩成一个按钮，
-/// 按住时以中心为轴展开成四向等长十字轨道，松手收回；交叉处无边框、无箭头。
+/// 点按以中心为轴展开成四向等长十字轨道，再点一次收回；交叉处无边框、无箭头，外轮廓圆角。
 /// 十字轨道：上下滑 = 目标端页面滚动；左右滑 = 目标端光标位置水平滑动。
 /// 按住「点击」+ 推摇杆 = 连续拖动；「点击」单独长按 5 秒 = 长按。
 class ViewController: UIViewController {
@@ -92,6 +92,8 @@ class ViewController: UIViewController {
 
     // MARK: - 滚轮状态
     private let scrollSpeedKey = "bletouchpad.scrollSpeed"
+    private let scrollSpeedMigratedKey = "bletouchpad.scrollSpeed.migratedV111"
+    private var scrollExpanded = false
     private var scrollPanActive = false
     private var activeScrollPan: UIPanGestureRecognizer?
     private var scrollAccumX: CGFloat = 0
@@ -102,30 +104,51 @@ class ViewController: UIViewController {
 
     private var scrollSpeed: CGFloat {
         get {
-            let v = UserDefaults.standard.object(forKey: scrollSpeedKey) as? Float ?? 0.5
+            let defaults = UserDefaults.standard
+            // v1.11 把显示范围从 0.5~1.5x 扩到 0.1~1.5x；旧设置按原倍率迁移，避免升级后突然变速。
+            if defaults.object(forKey: scrollSpeedMigratedKey) == nil {
+                let old = defaults.object(forKey: scrollSpeedKey) as? Float ?? 0.5
+                let oldMultiplier = 0.5 + CGFloat(old)
+                let migrated = (oldMultiplier - 0.1) / 1.4
+                defaults.set(Float(migrated), forKey: scrollSpeedKey)
+                defaults.set(true, forKey: scrollSpeedMigratedKey)
+                return max(0, min(1, migrated))
+            }
+            let v = defaults.object(forKey: scrollSpeedKey) as? Float ?? Float((1.0 - 0.1) / 1.4)
             return max(0, min(1, CGFloat(v)))
         }
         set { UserDefaults.standard.set(Float(newValue), forKey: scrollSpeedKey) }
     }
-    private var scrollSpan: CGFloat { 0.16 + scrollSpeed * 0.44 }
+    private var scrollSpan: CGFloat { 0.08 + scrollSpeed * 0.52 }
     private var scrollThreshold: CGFloat { 48 - scrollSpeed * 24 }
     private var scrollInterval: TimeInterval { 0.42 - scrollSpeed * 0.20 }
 
     // MARK: - 摇杆速度
     private let joystickSpeedKey = "bletouchpad.joystickSpeed"
+    private let joystickSpeedMigratedKey = "bletouchpad.joystickSpeed.migratedV111"
     private var joystickSpeed: CGFloat {
         get {
-            let v = UserDefaults.standard.object(forKey: joystickSpeedKey) as? Float ?? 0.5
+            let defaults = UserDefaults.standard
+            // 旧范围 0.5~1.5x，新范围 0.5~2.0x；保留用户原来的实际倍率。
+            if defaults.object(forKey: joystickSpeedMigratedKey) == nil {
+                let old = defaults.object(forKey: joystickSpeedKey) as? Float ?? 0.5
+                let oldMultiplier = 0.5 + CGFloat(old)
+                let migrated = (oldMultiplier - 0.5) / 1.5
+                defaults.set(Float(migrated), forKey: joystickSpeedKey)
+                defaults.set(true, forKey: joystickSpeedMigratedKey)
+                return max(0, min(1, migrated))
+            }
+            let v = defaults.object(forKey: joystickSpeedKey) as? Float ?? Float((1.0 - 0.5) / 1.5)
             return max(0, min(1, CGFloat(v)))
         }
         set { UserDefaults.standard.set(Float(newValue), forKey: joystickSpeedKey) }
     }
-    private var joystickMoveSpeed: CGFloat { 0.55 * (0.5 + joystickSpeed) }
+    private var joystickMoveSpeed: CGFloat { 0.55 * (0.5 + joystickSpeed * 1.5) }
 
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=CROSS_SCROLL_V110 fix=DRAG_CONTINUE_V110")
+        print("[BLETouchpad] layout=CROSS_TAP_ROUNDED_V111 fix=DRAG_CONTINUE_V110")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -154,23 +177,56 @@ class ViewController: UIViewController {
         } else {
             let a: CGFloat = 24
             let cx = b.midX, cy = b.midY
-            let p = UIBezierPath()
-            p.move(to: CGPoint(x: cx - a, y: 0))
-            p.addLine(to: CGPoint(x: cx + a, y: 0))
-            p.addLine(to: CGPoint(x: cx + a, y: cy - a))
-            p.addLine(to: CGPoint(x: b.width, y: cy - a))
-            p.addLine(to: CGPoint(x: b.width, y: cy + a))
-            p.addLine(to: CGPoint(x: cx + a, y: cy + a))
-            p.addLine(to: CGPoint(x: cx + a, y: b.height))
-            p.addLine(to: CGPoint(x: cx - a, y: b.height))
-            p.addLine(to: CGPoint(x: cx - a, y: cy + a))
-            p.addLine(to: CGPoint(x: 0, y: cy + a))
-            p.addLine(to: CGPoint(x: 0, y: cy - a))
-            p.addLine(to: CGPoint(x: cx - a, y: cy - a))
-            p.close()
-            path = p
+            let points: [CGPoint] = [
+                CGPoint(x: cx - a, y: 0),
+                CGPoint(x: cx + a, y: 0),
+                CGPoint(x: cx + a, y: cy - a),
+                CGPoint(x: b.width, y: cy - a),
+                CGPoint(x: b.width, y: cy + a),
+                CGPoint(x: cx + a, y: cy + a),
+                CGPoint(x: cx + a, y: b.height),
+                CGPoint(x: cx - a, y: b.height),
+                CGPoint(x: cx - a, y: cy + a),
+                CGPoint(x: 0, y: cy + a),
+                CGPoint(x: 0, y: cy - a),
+                CGPoint(x: cx - a, y: cy - a)
+            ]
+            // 单一闭合外轮廓：外角和内侧凹角统一圆角，交叉处仍然没有内部边框。
+            path = roundedPolygonPath(points, radius: 10)
         }
         crossLayer.path = path.cgPath
+    }
+
+    /// 对任意多边形顶点做圆角；同时支持十字的凸角与凹角。
+    private func roundedPolygonPath(_ points: [CGPoint], radius: CGFloat) -> UIBezierPath {
+        let path = UIBezierPath()
+        guard points.count >= 3 else { return path }
+        for i in points.indices {
+            let prev = points[(i - 1 + points.count) % points.count]
+            let cur = points[i]
+            let next = points[(i + 1) % points.count]
+            let ux = Double(prev.x - cur.x), uy = Double(prev.y - cur.y)
+            let wx = Double(next.x - cur.x), wy = Double(next.y - cur.y)
+            let lu = hypot(ux, uy), lw = hypot(wx, wy)
+            guard lu > 0.01, lw > 0.01 else { continue }
+            let nx = ux / lu, ny = uy / lu
+            let mx = wx / lw, my = wy / lw
+            let dot = max(-1.0, min(1.0, nx * mx + ny * my))
+            let phi = acos(dot)
+            let cross = nx * my - ny * mx
+            // 顺时针外轮廓：cross<0 为凸角，cross>0 为凹角；凹角切点距离取负。
+            let signedTan = tan(phi / 2) * (cross < 0 ? 1.0 : -1.0)
+            guard abs(signedTan) > 0.0001 else { continue }
+            var d = Double(radius) / signedTan
+            let maxD = min(lu, lw) / 2
+            d = max(-maxD, min(maxD, d))
+            let p1 = CGPoint(x: cur.x + CGFloat(nx * d), y: cur.y + CGFloat(ny * d))
+            let p2 = CGPoint(x: cur.x + CGFloat(mx * d), y: cur.y + CGFloat(my * d))
+            if i == 0 { path.move(to: p1) } else { path.addLine(to: p1) }
+            path.addQuadCurve(to: p2, controlPoint: cur)
+        }
+        path.close()
+        return path
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -563,7 +619,7 @@ class ViewController: UIViewController {
         scrollHeight = scrollStrip.heightAnchor.constraint(equalToConstant: 48)
         NSLayoutConstraint.activate([
             scrollStrip.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            // 收起按钮比上一版上移，展开后下沿也不会压到底部按钮
+            // 收起按钮上移给底部导航留空间；展开后横纵等长，宽度与四按钮总宽对齐
             scrollStrip.centerYAnchor.constraint(equalTo: actionRow.centerYAnchor, constant: 60),
             scrollWidth,
             scrollHeight,
@@ -583,32 +639,45 @@ class ViewController: UIViewController {
             scrollGlyph.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor)
         ])
 
+        let tap = UITapGestureRecognizer(target: self, action: #selector(scrollStripTapped(_:)))
+        tap.numberOfTapsRequired = 1
+        scrollStrip.addGestureRecognizer(tap)
+
         let pan = UIPanGestureRecognizer(target: self, action: #selector(scrollStripPanned(_:)))
         pan.minimumNumberOfTouches = 1
         pan.maximumNumberOfTouches = 1
         scrollStrip.addGestureRecognizer(pan)
     }
 
+    @objc private func scrollStripTapped(_ gr: UITapGestureRecognizer) {
+        setScrollExpanded(!scrollExpanded)
+    }
+
     private func setScrollExpanded(_ expanded: Bool) {
+        scrollExpanded = expanded
         scrollGlyph.isHidden = expanded
         scrollTrackH.isHidden = !expanded
         scrollTrackV.isHidden = !expanded
         scrollThumb.isHidden = !expanded
-        // 横臂与竖臂严格等长；按屏幕空间自适应，保证不压到底部按钮
         let size: CGFloat
         if expanded {
-            let centerY = scrollStrip.center.y
-            let bottomRoom = buttonStack.frame.minY - 16 - centerY
-            size = max(120, min(260, view.bounds.width - 32, bottomRoom * 2))
+            // 横向与底部四个按钮（含间距）总宽对齐，纵向严格等长。
+            let buttonsWidth = buttonStack.bounds.width > 0 ? buttonStack.bounds.width : view.bounds.width - 32
+            size = max(120, min(buttonsWidth, view.bounds.width - 32))
         } else {
             size = 48
+            scrollThumb.transform = .identity
+            scrollPanActive = false
+            activeScrollPan = nil
+            scrollAccumX = 0
+            scrollAccumY = 0
         }
         scrollWidth.constant = size
         scrollHeight.constant = size
         UIView.animate(withDuration: 0.18, animations: {
             self.view.layoutIfNeeded()
         }) { _ in
-            // 展开动画结束后轨道尺寸才稳定；若用户一直按住，补算一次滑块位置
+            // 自动展开并立即拖动时，动画结束后补算一次滑块位置。
             if expanded, self.scrollPanActive, let pan = self.activeScrollPan {
                 self.updateScrollThumb(to: pan.location(in: self.scrollStrip))
             }
@@ -632,7 +701,7 @@ class ViewController: UIViewController {
     @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
         switch gr.state {
         case .began:
-            setScrollExpanded(true)
+            if !scrollExpanded { setScrollExpanded(true) }
             scrollPanActive = true
             activeScrollPan = gr
             // 位移用 view 坐标系累积，不受展开动画改变 bounds 的影响
@@ -680,7 +749,7 @@ class ViewController: UIViewController {
             lastScrollX = 0
             lastScrollY = 0
             scrollThumb.transform = .identity
-            setScrollExpanded(false)
+            // 保持展开：由下一次点按收起，不再松手收回。
         @unknown default: break
         }
     }
@@ -836,17 +905,19 @@ class ViewController: UIViewController {
     }
 
     private func updateScrollSpeedLabel() {
-        scrollSpeedLabel.text = String(format: "滚轮速度 %.1f×", Double(0.5 + scrollSpeed))
+        scrollSpeedLabel.text = String(format: "滚轮速度 %.1f×", Double(0.1 + scrollSpeed * 1.4))
     }
     @objc private func scrollSpeedStep(_ sender: UIButton) {
-        scrollSpeed = max(0, min(1, scrollSpeed + (sender.tag == 1 ? 0.1 : -0.1)))
+        let delta: CGFloat = 0.1 / 1.4
+        scrollSpeed = max(0, min(1, scrollSpeed + (sender.tag == 1 ? delta : -delta)))
         updateScrollSpeedLabel()
     }
     private func updateJoystickSpeedLabel() {
-        joystickSpeedLabel.text = String(format: "摇杆速度 %.1f×", Double(0.5 + joystickSpeed))
+        joystickSpeedLabel.text = String(format: "摇杆速度 %.1f×", Double(0.5 + joystickSpeed * 1.5))
     }
     @objc private func joystickSpeedStep(_ sender: UIButton) {
-        joystickSpeed = max(0, min(1, joystickSpeed + (sender.tag == 1 ? 0.1 : -0.1)))
+        let delta: CGFloat = 0.1 / 1.5
+        joystickSpeed = max(0, min(1, joystickSpeed + (sender.tag == 1 ? delta : -delta)))
         updateJoystickSpeedLabel()
     }
 

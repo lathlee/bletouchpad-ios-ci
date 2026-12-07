@@ -73,6 +73,12 @@ class ViewController: UIViewController {
     private var showAllSwitch: UISwitch!
     private var deviceList: [DiscoveredDevice] = []
 
+    // MARK: - 触觉反馈（iPhone Taptic Engine，v1.15.0）
+    private let tapHaptic = UIImpactFeedbackGenerator(style: .light)
+    private let scrollHaptic = UISelectionFeedbackGenerator()
+    private var scrollHapticAccum: CGFloat = 0
+    private let scrollHapticStep: CGFloat = 22
+
     private let ble = BLEManager.shared
 
     // MARK: - 光标 / 摇杆状态
@@ -151,12 +157,37 @@ class ViewController: UIViewController {
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=CLEAN_CROSS_V114 corners=CORNER_NO_HOOK_V141 arm=ARM_WIDER_V114 version=VERSION_LOWER_V114 base=STATIC_CROSS_V113 more=MORE_BIGGER_V113 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
+        print("[BLETouchpad] haptic=HAPTIC_TAP_V115/HAPTIC_SCROLL_V115 layout=CLEAN_CROSS_V114 corners=CORNER_NO_HOOK_V141 arm=ARM_WIDER_V114 version=VERSION_LOWER_V114 base=STATIC_CROSS_V113 more=MORE_BIGGER_V113 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
+        installButtonHaptics()   // 所有按钮统一加一次「敲击」触觉反馈
+        tapHaptic.prepare()
+        scrollHaptic.prepare()
         bindBLE()
         ble.startScan()
+    }
+
+    /// 递归给界面上所有 UIButton 挂一次「点击敲击」触觉反馈（含更多面板与设备面板）。
+    /// 锚点：HAPTIC_TAP_V115
+    private func installButtonHaptics() {
+        var stack: [UIView] = [view]
+        while let current = stack.popLast() {
+            if let button = current as? UIButton {
+                button.addTarget(self, action: #selector(playTapHaptic), for: .touchUpInside)
+            }
+            stack.append(contentsOf: current.subviews)
+        }
+    }
+
+    @objc private func playTapHaptic() {
+        tapHaptic.impactOccurred()
+    }
+
+    /// 滚轮每移动一段距离触发一次选择反馈，和系统滚动日期/计时器一致。
+    /// 锚点：HAPTIC_SCROLL_V115
+    private func playScrollHaptic() {
+        scrollHaptic.selectionChanged()
     }
 
     override func viewDidLayoutSubviews() {
@@ -573,6 +604,7 @@ class ViewController: UIViewController {
             guard let self = self, self.clickButtonHeld, !self.dragUsedWhileHeld else { return }
             self.longPressFired = true
             self.sendActionAtCursor(self.ACT_LONGPRESS)
+            self.playTapHaptic()
             self.flash(self.tapButton)
         }
     }
@@ -679,6 +711,7 @@ class ViewController: UIViewController {
             lastScrollY = t.y
             scrollAccumX = 0
             scrollAccumY = 0
+            scrollHapticAccum = 0
         case .changed:
             let t = gr.translation(in: view)
             let dx = t.x - lastScrollX
@@ -686,6 +719,12 @@ class ViewController: UIViewController {
             lastScrollX = t.x
             lastScrollY = t.y
             updateScrollThumb(to: gr.location(in: scrollTrackContainer))
+            // 每移动一段距离「咔哒」一次，与系统滚动日期/计时器同样的选择反馈
+            scrollHapticAccum += max(abs(dx), abs(dy))
+            if scrollHapticAccum >= scrollHapticStep {
+                scrollHapticAccum -= scrollHapticStep
+                playScrollHaptic()
+            }
             let now = Date().timeIntervalSince1970
             if abs(dy) >= abs(dx) {
                 scrollAccumY += dy
@@ -715,6 +754,7 @@ class ViewController: UIViewController {
             activeScrollPan = nil
             scrollAccumX = 0
             scrollAccumY = 0
+            scrollHapticAccum = 0
             lastScrollX = 0
             lastScrollY = 0
             // 常驻十字不收起，只把中心滑块弹回中点

@@ -151,7 +151,7 @@ class ViewController: UIViewController {
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=CLEAN_CROSS_V114 arm=ARM_WIDER_V114 version=VERSION_LOWER_V114 base=STATIC_CROSS_V113 more=MORE_BIGGER_V113 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
+        print("[BLETouchpad] layout=CLEAN_CROSS_V114 corners=CORNER_NO_HOOK_V141 arm=ARM_WIDER_V114 version=VERSION_LOWER_V114 base=STATIC_CROSS_V113 more=MORE_BIGGER_V113 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -229,9 +229,10 @@ class ViewController: UIViewController {
             let mx = wx / lw, my = wy / lw
             let dot = max(-1.0, min(1.0, nx * mx + ny * my))
             let phi = acos(dot)
-            let cross = nx * my - ny * mx
-            // 顺时针外轮廓：cross<0 为凸角，cross>0 为凹角；凹角切点距离取负。
-            let signedTan = tan(phi / 2) * (cross < 0 ? 1.0 : -1.0)
+            // v1.14.1：切点一律沿相邻边正回退（d>0）。凸角得到外凸圆角，凹角得到内凹圆角。
+            // 旧版凹角取负 d，切点越过顶点落到反向延长线上，描边就在交叉处折出四个小钩状杂线。
+            // 锚点：CORNER_NO_HOOK_V141
+            let signedTan = tan(phi / 2)
             guard abs(signedTan) > 0.0001 else { continue }
             var d = Double(radius) / signedTan
             let maxD = min(lu, lw) / 2

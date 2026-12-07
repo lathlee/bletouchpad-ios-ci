@@ -49,9 +49,7 @@ class ViewController: UIViewController {
     private var tapInnerButton: UIButton!
 
     private let scrollStrip = UIView()                  // 常驻十字：接收四向滑动
-    private let scrollTrackContainer = UIView()         // 承载 crossLayer 的底层容器
-    private let scrollTrackH = UIView()
-    private let scrollTrackV = UIView()
+    private let scrollTrackContainer = UIView()         // 承载 crossLayer 与中心滑块的底层容器
     private let scrollThumb = UIView()
     private let crossLayer = CAShapeLayer()
     private var scrollHeight: NSLayoutConstraint!       // 十字边长（高）
@@ -153,7 +151,7 @@ class ViewController: UIViewController {
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=STATIC_CROSS_V113 more=MORE_BIGGER_V113 version=VERSION_LABEL_V113 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
+        print("[BLETouchpad] layout=CLEAN_CROSS_V114 arm=ARM_WIDER_V114 version=VERSION_LOWER_V114 base=STATIC_CROSS_V113 more=MORE_BIGGER_V113 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -189,12 +187,14 @@ class ViewController: UIViewController {
 
     /// 常驻十字：一条闭合路径画外轮廓，单一描边 → 交叉处没有内部边框。
     /// 四个末端（凸角）与四个内凹角统一圆角，和确认的效果图一致。
+    /// v1.14.0：横纵臂宽加粗一半（48pt → 72pt），交叉处不再画任何内部轨道线。
     private func updateCrossShape() {
         let size = scrollWidth != nil ? scrollWidth.constant : 0
         guard size > 1 else { return }
         let b = CGRect(x: 0, y: 0, width: size, height: size)
         crossLayer.frame = b
-        let a: CGFloat = 24
+        let a: CGFloat = 36                     // 臂半宽 36 → 臂宽 72pt = 原 48pt 的 1.5 倍
+        // 交叉处天然干净：单一闭合路径，无内部边框；锚点 CLEAN_CROSS_V114
         let cx = b.midX, cy = b.midY
         let points: [CGPoint] = [
             CGPoint(x: cx - a, y: 0),
@@ -414,7 +414,7 @@ class ViewController: UIViewController {
         versionLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(versionLabel)
         NSLayoutConstraint.activate([
-            versionLabel.topAnchor.constraint(equalTo: buttonStack.bottomAnchor, constant: 2),
+            versionLabel.topAnchor.constraint(equalTo: buttonStack.bottomAnchor, constant: 10),   // v1.14.0：版本号再下移一点，锚点 VERSION_LOWER_V114
             versionLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             versionLabel.heightAnchor.constraint(equalToConstant: 12)
         ])
@@ -604,7 +604,7 @@ class ViewController: UIViewController {
         scrollStrip.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scrollStrip)
 
-        // 底层容器铺满十字，承载 crossLayer 与横竖轨道
+        // 底层容器铺满十字，承载 crossLayer 与中心滑块（v1.14.0 起不再有内部轨道线）
         scrollTrackContainer.backgroundColor = .clear
         scrollTrackContainer.clipsToBounds = false
         scrollTrackContainer.isUserInteractionEnabled = false
@@ -617,16 +617,8 @@ class ViewController: UIViewController {
         crossLayer.lineWidth = 1.5
         scrollTrackContainer.layer.addSublayer(crossLayer)
 
-        scrollTrackH.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
-        scrollTrackH.layer.cornerRadius = 6
-        scrollTrackH.translatesAutoresizingMaskIntoConstraints = false
-        scrollTrackContainer.addSubview(scrollTrackH)
-
-        scrollTrackV.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
-        scrollTrackV.layer.cornerRadius = 6
-        scrollTrackV.translatesAutoresizingMaskIntoConstraints = false
-        scrollTrackContainer.addSubview(scrollTrackV)
-
+        // v1.14.0：交叉处保持干净，不再添加贯穿十字的横竖深色轨道线。
+        // 锚点：CLEAN_CROSS_V114 / ARM_WIDER_V114
         scrollThumb.backgroundColor = theme
         scrollThumb.layer.cornerRadius = 9
         scrollThumb.translatesAutoresizingMaskIntoConstraints = false
@@ -645,14 +637,6 @@ class ViewController: UIViewController {
             scrollTrackContainer.trailingAnchor.constraint(equalTo: scrollStrip.trailingAnchor),
             scrollTrackContainer.topAnchor.constraint(equalTo: scrollStrip.topAnchor),
             scrollTrackContainer.bottomAnchor.constraint(equalTo: scrollStrip.bottomAnchor),
-            scrollTrackH.centerXAnchor.constraint(equalTo: scrollTrackContainer.centerXAnchor),
-            scrollTrackH.centerYAnchor.constraint(equalTo: scrollTrackContainer.centerYAnchor),
-            scrollTrackH.widthAnchor.constraint(equalTo: scrollTrackContainer.widthAnchor, constant: -16),
-            scrollTrackH.heightAnchor.constraint(equalToConstant: 12),
-            scrollTrackV.centerXAnchor.constraint(equalTo: scrollTrackContainer.centerXAnchor),
-            scrollTrackV.centerYAnchor.constraint(equalTo: scrollTrackContainer.centerYAnchor),
-            scrollTrackV.widthAnchor.constraint(equalToConstant: 12),
-            scrollTrackV.heightAnchor.constraint(equalTo: scrollTrackContainer.heightAnchor, constant: -16),
             scrollThumb.centerXAnchor.constraint(equalTo: scrollTrackContainer.centerXAnchor),
             scrollThumb.centerYAnchor.constraint(equalTo: scrollTrackContainer.centerYAnchor),
             scrollThumb.widthAnchor.constraint(equalToConstant: 28),
@@ -671,7 +655,7 @@ class ViewController: UIViewController {
     /// 滑块只沿位移较大的那根轴移动，四向可达且不会跑到十字外的空白区。
     private func updateScrollThumb(to locationInStrip: CGPoint) {
         let b = scrollTrackContainer.bounds
-        let halfArm: CGFloat = 24
+        let halfArm: CGFloat = 24      // 滑块活动边距，与臂宽无关；v1.14.0 加粗臂宽后保持不变
         let maxX = max(0, b.width / 2 - halfArm)
         let maxY = max(0, b.height / 2 - halfArm)
         var dx = locationInStrip.x - b.midX

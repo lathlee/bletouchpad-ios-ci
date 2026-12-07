@@ -1,31 +1,12 @@
 import UIKit
 import QuartzCore
 
-/// 滚轮按钮：把触摸开始/结束立即回调给 ViewController。
-/// 与 pan 手势识别器配合时设置 delaysTouchesBegan=false / cancelsTouchesInView=false，
-/// 保证手指一碰下就展开、一离屏就收起。
-private final class ScrollStripView: UIView {
-    var onTouchBegan: (() -> Void)?
-    var onTouchEnded: (() -> Void)?
-
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesBegan(touches, with: event)
-        onTouchBegan?()
-    }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesEnded(touches, with: event)
-        onTouchEnded?()
-    }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesCancelled(touches, with: event)
-        onTouchEnded?()
-    }
-}
-
 /// iPhone 端：竖屏版。
 /// 摇杆居中放大（接近全屏宽），只移动目标端圆点，本身不点击。
-/// 点击按钮在摇杆下方靠左；滚轮在屏幕中下方，默认收缩成一个按钮，
-/// 手指触碰按钮即从按钮位置向四向伸出十字轨道，离屏自动收起；交叉处无边框、无箭头，外轮廓圆角。
+/// 中下方为「常驻」四向十字轨道：没有滚轮按钮、不做展开/收起；横纵等长
+/// （优先等于摇杆圆直径，竖屏空间不足时按可用高度收一点）、左右居中留白等距，
+/// 四个末端与四个凹角均带圆角，交叉处无内部边框、无箭头。
+/// 点击按钮移到右侧对称位置，顶部与十字顶端对齐；十字底部与四按钮留一点空隙。
 /// 十字轨道：上下滑 = 目标端页面滚动；左右滑 = 目标端光标位置水平滑动。
 /// 按住「点击」+ 推摇杆 = 连续拖动；「点击」单独长按 5 秒 = 长按。
 class ViewController: UIViewController {
@@ -64,23 +45,20 @@ class ViewController: UIViewController {
     private let joystickKnob = UIView()
     private let joystickHint = UILabel()
 
-    private let actionRow = UIView()
     private let tapButton: UIButton = UIButton(type: .system)
     private var tapInnerButton: UIButton!
 
-    private let scrollStrip = ScrollStripView()
-    private let scrollTrackContainer = UIView()
-    private let scrollButtonShape = CAShapeLayer()
+    private let scrollStrip = UIView()                  // 常驻十字：接收四向滑动
+    private let scrollTrackContainer = UIView()         // 承载 crossLayer 的底层容器
     private let scrollTrackH = UIView()
     private let scrollTrackV = UIView()
     private let scrollThumb = UIView()
-    private let scrollGlyph = UILabel()
     private let crossLayer = CAShapeLayer()
-    private var scrollHeight: NSLayoutConstraint!
-    private var scrollWidth: NSLayoutConstraint!
-    private var scrollExpandedSize: CGFloat = 48
+    private var scrollHeight: NSLayoutConstraint!       // 十字边长（高）
+    private var scrollWidth: NSLayoutConstraint!        // 十字边长（宽）
 
     private let buttonStack = UIStackView()
+    private let versionLabel = UILabel()                // 四按钮下方居中的版本号小字
     private let morePanel = UIView()
     private let scrollSpeedLabel = UILabel()
     private var volumeMinusButton: UIButton!
@@ -117,7 +95,6 @@ class ViewController: UIViewController {
     // MARK: - 滚轮状态
     private let scrollSpeedKey = "bletouchpad.scrollSpeed"
     private let scrollSpeedMigratedKey = "bletouchpad.scrollSpeed.migratedV111"
-    private var scrollExpanded = false
     private var scrollPanActive = false
     private var activeScrollPan: UIPanGestureRecognizer?
     private var scrollAccumX: CGFloat = 0
@@ -176,7 +153,7 @@ class ViewController: UIViewController {
     // MARK: - 生命周期
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("[BLETouchpad] layout=CROSS_SPREAD_ON_TOUCH_V112 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
+        print("[BLETouchpad] layout=STATIC_CROSS_V113 more=MORE_BIGGER_V113 version=VERSION_LABEL_V113 speed=JOYSTICK_FAST_V112 fix=DRAG_CONTINUE_V110")
         view.backgroundColor = bg
         setupUI()
         setupDevicePanel()
@@ -190,70 +167,50 @@ class ViewController: UIViewController {
         joystickBase.layer.cornerRadius = joystickBase.bounds.width / 2
         joystickRing.layer.cornerRadius = joystickRing.bounds.width / 2
         joystickKnob.layer.cornerRadius = joystickKnob.bounds.width / 2
-        updateScrollTrackSizeIfNeeded()
+        updateCrossSizeIfNeeded()
         updateCrossShape()
     }
 
-    /// 轨道容器始终保持「四按钮总宽」的大尺寸，只用 transform 从中心 48pt 按钮缩放伸出。
-    private func updateScrollTrackSizeIfNeeded() {
+    /// 常驻十字：边长优先取摇杆圆直径（横纵都对齐），左右居中 → 两侧留白自动等距。
+    /// 竖屏高度不够时按「摇杆提示下方 → 底部按钮上方」的实际可用高度收一点，
+    /// 保证十字既不遮摇杆、也不压住下方四个按钮。只改尺寸，不碰任何发送逻辑。
+    private func updateCrossSizeIfNeeded() {
         guard scrollWidth != nil, scrollHeight != nil else { return }
-        let buttonsWidth = buttonStack.bounds.width > 0 ? buttonStack.bounds.width : view.bounds.width - 32
-        let size = max(120, min(buttonsWidth, view.bounds.width - 32))
-        guard abs(scrollExpandedSize - size) > 0.5 else { return }
-        scrollExpandedSize = size
+        let diameter = joystickBase.bounds.width
+        guard diameter > 1, buttonStack.frame.minY > 1 else { return }
+        let crossBottomLimit = buttonStack.frame.minY - 10      // 十字底部与按钮留一点空隙
+        let minTop = joystickHint.frame.maxY + 8                // 十字顶部不越过摇杆提示
+        let available = max(140, crossBottomLimit - minTop)
+        let size = min(diameter, available, view.bounds.width - 32)
+        guard abs(scrollWidth.constant - size) > 0.5 else { return }
         scrollWidth.constant = size
         scrollHeight.constant = size
-        updateScrollTransform(animated: false)
     }
 
-    private func updateScrollTransform(animated: Bool) {
-        if scrollExpanded { scrollTrackContainer.isHidden = false }
-        let scale = scrollExpanded ? 1.0 : 48.0 / scrollExpandedSize
-        let changes = {
-            self.scrollTrackContainer.transform = CGAffineTransform(scaleX: scale, y: scale)
-            self.scrollTrackContainer.alpha = self.scrollExpanded ? 1 : 0
-            self.scrollButtonShape.opacity = self.scrollExpanded ? 0 : 1
-        }
-        if animated {
-            UIView.animate(withDuration: 0.16, animations: changes) { _ in
-                if !self.scrollExpanded { self.scrollTrackContainer.isHidden = true }
-            }
-        } else {
-            changes()
-            self.scrollTrackContainer.isHidden = !scrollExpanded
-        }
-    }
-
-    /// 用一条闭合路径画十字外轮廓：单一描边，交叉处自然没有内部边框。
-    /// 收起时退化为圆角小方块，展开时横臂竖臂等长。
+    /// 常驻十字：一条闭合路径画外轮廓，单一描边 → 交叉处没有内部边框。
+    /// 四个末端（凸角）与四个内凹角统一圆角，和确认的效果图一致。
     private func updateCrossShape() {
-        let b = scrollTrackContainer.bounds
-        guard b.width > 1, b.height > 1 else { return }
+        let size = scrollWidth != nil ? scrollWidth.constant : 0
+        guard size > 1 else { return }
+        let b = CGRect(x: 0, y: 0, width: size, height: size)
         crossLayer.frame = b
-        let path: UIBezierPath
-        if b.width < 80 {
-            path = UIBezierPath(roundedRect: b, cornerRadius: 10)
-        } else {
-            let a: CGFloat = 24
-            let cx = b.midX, cy = b.midY
-            let points: [CGPoint] = [
-                CGPoint(x: cx - a, y: 0),
-                CGPoint(x: cx + a, y: 0),
-                CGPoint(x: cx + a, y: cy - a),
-                CGPoint(x: b.width, y: cy - a),
-                CGPoint(x: b.width, y: cy + a),
-                CGPoint(x: cx + a, y: cy + a),
-                CGPoint(x: cx + a, y: b.height),
-                CGPoint(x: cx - a, y: b.height),
-                CGPoint(x: cx - a, y: cy + a),
-                CGPoint(x: 0, y: cy + a),
-                CGPoint(x: 0, y: cy - a),
-                CGPoint(x: cx - a, y: cy - a)
-            ]
-            // 单一闭合外轮廓：外角和内侧凹角统一圆角，交叉处仍然没有内部边框。
-            path = roundedPolygonPath(points, radius: 10)
-        }
-        crossLayer.path = path.cgPath
+        let a: CGFloat = 24
+        let cx = b.midX, cy = b.midY
+        let points: [CGPoint] = [
+            CGPoint(x: cx - a, y: 0),
+            CGPoint(x: cx + a, y: 0),
+            CGPoint(x: cx + a, y: cy - a),
+            CGPoint(x: b.width, y: cy - a),
+            CGPoint(x: b.width, y: cy + a),
+            CGPoint(x: cx + a, y: cy + a),
+            CGPoint(x: cx + a, y: b.height),
+            CGPoint(x: cx - a, y: b.height),
+            CGPoint(x: cx - a, y: cy + a),
+            CGPoint(x: 0, y: cy + a),
+            CGPoint(x: 0, y: cy - a),
+            CGPoint(x: cx - a, y: cy - a)
+        ]
+        crossLayer.path = roundedPolygonPath(points, radius: 12).cgPath
     }
 
     /// 对任意多边形顶点做圆角；同时支持十字的凸角与凹角。
@@ -423,18 +380,9 @@ class ViewController: UIViewController {
         pan.maximumNumberOfTouches = 1
         joystickBase.addGestureRecognizer(pan)
 
-        // 点击 + 滚轮 这一行，紧跟摇杆提示下方
-        actionRow.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(actionRow)
-        NSLayoutConstraint.activate([
-            actionRow.topAnchor.constraint(equalTo: joystickHint.bottomAnchor, constant: 8),
-            actionRow.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            actionRow.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            actionRow.heightAnchor.constraint(equalToConstant: 56)
-        ])
-
-        setupTapButton()
+        // 先放常驻十字，再放点击按钮（保证点击按钮在十字之上、可点击）
         setupScrollStrip()
+        setupTapButton()
 
         // 底部四个按钮横排，沉底
         buttonStack.axis = .horizontal
@@ -454,6 +402,21 @@ class ViewController: UIViewController {
             buttonStack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             buttonStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
             buttonStack.heightAnchor.constraint(equalToConstant: 48)
+        ])
+
+        // 四按钮下方：居中的版本号小字（从 Info.plist 读，不写死）
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+        versionLabel.text = "v\(ver) (\(build))"
+        versionLabel.textColor = theme.withAlphaComponent(0.65)
+        versionLabel.font = .systemFont(ofSize: 10, weight: .regular)
+        versionLabel.textAlignment = .center
+        versionLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(versionLabel)
+        NSLayoutConstraint.activate([
+            versionLabel.topAnchor.constraint(equalTo: buttonStack.bottomAnchor, constant: 2),
+            versionLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            versionLabel.heightAnchor.constraint(equalToConstant: 12)
         ])
 
         setupMorePanel()
@@ -583,16 +546,16 @@ class ViewController: UIViewController {
         tapInnerButton = b
         tapButton.addSubview(b)
         tapButton.translatesAutoresizingMaskIntoConstraints = false
-        // 必须先加入视图层级，才能激活引用 actionRow 的约束，否则启动时直接崩溃
-        actionRow.addSubview(tapButton)
+        // 直接挂到 view 上（去掉旧的独立行容器），并置于十字之上，避免被轨道容器截获触摸
+        view.addSubview(tapButton)
         NSLayoutConstraint.activate([
             b.leadingAnchor.constraint(equalTo: tapButton.leadingAnchor),
             b.trailingAnchor.constraint(equalTo: tapButton.trailingAnchor),
             b.topAnchor.constraint(equalTo: tapButton.topAnchor),
             b.bottomAnchor.constraint(equalTo: tapButton.bottomAnchor),
-            // 点击按钮靠左移，给中间的十字轨道让出位置
-            tapButton.leadingAnchor.constraint(equalTo: actionRow.leadingAnchor, constant: 8),
-            tapButton.centerYAnchor.constraint(equalTo: actionRow.centerYAnchor),
+            // 点击按钮移到右侧对称位置；顶部与十字顶端对齐
+            tapButton.topAnchor.constraint(equalTo: scrollStrip.topAnchor),
+            tapButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
             tapButton.widthAnchor.constraint(equalToConstant: 100),
             tapButton.heightAnchor.constraint(equalToConstant: 48)
         ])
@@ -633,33 +596,22 @@ class ViewController: UIViewController {
         dragUsedWhileHeld = false
     }
 
-    // MARK: - 滚轮（四向等长十字轨道）
+    // MARK: - 常驻四向十字轨道（无滚轮按钮、无展开/收起）
     private func setupScrollStrip() {
         scrollStrip.backgroundColor = .clear
         scrollStrip.clipsToBounds = false
         scrollStrip.isUserInteractionEnabled = true
         scrollStrip.translatesAutoresizingMaskIntoConstraints = false
-
-        // 固定的 48pt 按钮底板：展开时淡出，收起时显示。
-        scrollButtonShape.frame = CGRect(x: 0, y: 0, width: 48, height: 48)
-        scrollButtonShape.fillColor = UIColor(red: 0.05, green: 0.13, blue: 0.22, alpha: 1.0).cgColor
-        scrollButtonShape.strokeColor = theme.cgColor
-        scrollButtonShape.lineWidth = 1.5
-        scrollButtonShape.path = UIBezierPath(roundedRect: CGRect(x: 0.75, y: 0.75, width: 46.5, height: 46.5), cornerRadius: 10).cgPath
-        scrollStrip.layer.addSublayer(scrollButtonShape)
-
-        // 直接挂在 view 上，展开后整条十字都能接收触摸，不受 actionRow 高度限制
         view.addSubview(scrollStrip)
 
-        // 独立的大尺寸轨道容器：始终以按钮中心为中心，收起时缩到 48pt。
+        // 底层容器铺满十字，承载 crossLayer 与横竖轨道
         scrollTrackContainer.backgroundColor = .clear
         scrollTrackContainer.clipsToBounds = false
-        scrollTrackContainer.isUserInteractionEnabled = true
+        scrollTrackContainer.isUserInteractionEnabled = false
         scrollTrackContainer.translatesAutoresizingMaskIntoConstraints = false
-        scrollTrackContainer.isHidden = true
         scrollStrip.addSubview(scrollTrackContainer)
 
-        // 一条闭合路径描边：交叉处自然没有内部边框，也不需要方向箭头
+        // 单一闭合路径描边：交叉处没有内部边框，四个末端与凹角均圆角
         crossLayer.fillColor = UIColor(red: 0.05, green: 0.13, blue: 0.22, alpha: 1.0).cgColor
         crossLayer.strokeColor = theme.cgColor
         crossLayer.lineWidth = 1.5
@@ -667,41 +619,32 @@ class ViewController: UIViewController {
 
         scrollTrackH.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
         scrollTrackH.layer.cornerRadius = 6
-        scrollTrackH.isHidden = true
         scrollTrackH.translatesAutoresizingMaskIntoConstraints = false
         scrollTrackContainer.addSubview(scrollTrackH)
 
         scrollTrackV.backgroundColor = UIColor(red: 0.11, green: 0.24, blue: 0.36, alpha: 1.0)
         scrollTrackV.layer.cornerRadius = 6
-        scrollTrackV.isHidden = true
         scrollTrackV.translatesAutoresizingMaskIntoConstraints = false
         scrollTrackContainer.addSubview(scrollTrackV)
 
         scrollThumb.backgroundColor = theme
         scrollThumb.layer.cornerRadius = 9
-        scrollThumb.isHidden = true
         scrollThumb.translatesAutoresizingMaskIntoConstraints = false
         scrollTrackContainer.addSubview(scrollThumb)
 
-        scrollGlyph.text = "滚轮"
-        scrollGlyph.textColor = theme
-        scrollGlyph.font = .systemFont(ofSize: 11, weight: .medium)
-        scrollGlyph.textAlignment = .center
-        scrollGlyph.translatesAutoresizingMaskIntoConstraints = false
-        scrollStrip.addSubview(scrollGlyph)
-
-        scrollWidth = scrollTrackContainer.widthAnchor.constraint(equalToConstant: 48)
-        scrollHeight = scrollTrackContainer.heightAnchor.constraint(equalToConstant: 48)
+        // 边长由 viewDidLayoutSubviews 按可用高度计算后写入常量
+        scrollWidth = scrollStrip.widthAnchor.constraint(equalToConstant: 260)
+        scrollHeight = scrollStrip.heightAnchor.constraint(equalToConstant: 260)
         NSLayoutConstraint.activate([
             scrollStrip.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            // 固定按钮位置；展开轨道以这个中心向四向伸出
-            scrollStrip.centerYAnchor.constraint(equalTo: actionRow.centerYAnchor, constant: 60),
-            scrollStrip.widthAnchor.constraint(equalToConstant: 48),
-            scrollStrip.heightAnchor.constraint(equalToConstant: 48),
-            scrollTrackContainer.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
-            scrollTrackContainer.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor),
+            // 底部与四按钮留一点空隙：buttonStack.top = safeBottom - 64，再上移 10
+            scrollStrip.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -74),
             scrollWidth,
             scrollHeight,
+            scrollTrackContainer.leadingAnchor.constraint(equalTo: scrollStrip.leadingAnchor),
+            scrollTrackContainer.trailingAnchor.constraint(equalTo: scrollStrip.trailingAnchor),
+            scrollTrackContainer.topAnchor.constraint(equalTo: scrollStrip.topAnchor),
+            scrollTrackContainer.bottomAnchor.constraint(equalTo: scrollStrip.bottomAnchor),
             scrollTrackH.centerXAnchor.constraint(equalTo: scrollTrackContainer.centerXAnchor),
             scrollTrackH.centerYAnchor.constraint(equalTo: scrollTrackContainer.centerYAnchor),
             scrollTrackH.widthAnchor.constraint(equalTo: scrollTrackContainer.widthAnchor, constant: -16),
@@ -713,40 +656,16 @@ class ViewController: UIViewController {
             scrollThumb.centerXAnchor.constraint(equalTo: scrollTrackContainer.centerXAnchor),
             scrollThumb.centerYAnchor.constraint(equalTo: scrollTrackContainer.centerYAnchor),
             scrollThumb.widthAnchor.constraint(equalToConstant: 28),
-            scrollThumb.heightAnchor.constraint(equalToConstant: 28),
-            scrollGlyph.centerXAnchor.constraint(equalTo: scrollStrip.centerXAnchor),
-            scrollGlyph.centerYAnchor.constraint(equalTo: scrollStrip.centerYAnchor)
+            scrollThumb.heightAnchor.constraint(equalToConstant: 28)
         ])
 
-        scrollStrip.onTouchBegan = { [weak self] in
-            self?.setScrollExpanded(true)
-        }
-        scrollStrip.onTouchEnded = { [weak self] in
-            self?.setScrollExpanded(false)
-        }
-
+        // 四向滑动手势：常驻十字本身即滑动区，不再有展开/收起
         let pan = UIPanGestureRecognizer(target: self, action: #selector(scrollStripPanned(_:)))
         pan.minimumNumberOfTouches = 1
         pan.maximumNumberOfTouches = 1
         pan.delaysTouchesBegan = false
         pan.cancelsTouchesInView = false
         scrollStrip.addGestureRecognizer(pan)
-    }
-
-    private func setScrollExpanded(_ expanded: Bool) {
-        scrollExpanded = expanded
-        scrollGlyph.isHidden = expanded
-        scrollTrackH.isHidden = !expanded
-        scrollTrackV.isHidden = !expanded
-        scrollThumb.isHidden = !expanded
-        if !expanded {
-            scrollThumb.transform = .identity
-            scrollPanActive = false
-            activeScrollPan = nil
-            scrollAccumX = 0
-            scrollAccumY = 0
-        }
-        updateScrollTransform(animated: true)
     }
 
     /// 滑块只沿位移较大的那根轴移动，四向可达且不会跑到十字外的空白区。
@@ -766,7 +685,7 @@ class ViewController: UIViewController {
     @objc private func scrollStripPanned(_ gr: UIPanGestureRecognizer) {
         switch gr.state {
         case .began:
-            // 展开由 ScrollStripView.touchesBegan 立即触发，不等 pan 移动阈值。
+            // 常驻十字无需展开；从手指落点开始累积位移。
             scrollPanActive = true
             activeScrollPan = gr
             // 位移用 view 坐标系累积，不受展开动画改变 bounds 的影响
@@ -813,8 +732,8 @@ class ViewController: UIViewController {
             scrollAccumY = 0
             lastScrollX = 0
             lastScrollY = 0
+            // 常驻十字不收起，只把中心滑块弹回中点
             scrollThumb.transform = .identity
-            // 真正收起由 ScrollStripView 的 touchesEnded/touchesCancelled 负责。
         @unknown default: break
         }
     }
@@ -838,12 +757,12 @@ class ViewController: UIViewController {
                  x2: left ? l : r, y2: y)
     }
 
-    // MARK: - 更多面板
+    // MARK: - 更多面板（整体放大 30%，按钮与文字同步放大；右对齐到「更多」按钮右侧）
     private func setupMorePanel() {
         morePanel.backgroundColor = UIColor(red: 0.05, green: 0.11, blue: 0.20, alpha: 1)
         morePanel.layer.borderWidth = 1
         morePanel.layer.borderColor = theme.cgColor
-        morePanel.layer.cornerRadius = 10
+        morePanel.layer.cornerRadius = 13
         morePanel.isHidden = true
         morePanel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(morePanel)
@@ -853,27 +772,27 @@ class ViewController: UIViewController {
         let screenRow = UIStackView()
         screenRow.axis = .horizontal
         screenRow.distribution = .fillEqually
-        screenRow.spacing = 8
+        screenRow.spacing = 10
         screenRow.translatesAutoresizingMaskIntoConstraints = false
         morePanel.addSubview(screenRow)
         for (title, action) in [("◐ 熄屏", ACT_SCREEN_OFF), ("☀ 亮屏", ACT_SCREEN_ON)] {
             let b = UIButton(type: .system)
             b.setTitle(title, for: .normal)
             b.setTitleColor(theme, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+            b.titleLabel?.font = .systemFont(ofSize: 17, weight: .medium)
             b.backgroundColor = theme.withAlphaComponent(0.08)
             b.layer.borderWidth = 1
             b.layer.borderColor = theme.cgColor
-            b.layer.cornerRadius = 6
+            b.layer.cornerRadius = 8
             b.tag = Int(action)
             b.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
             screenRow.addArrangedSubview(b)
         }
         NSLayoutConstraint.activate([
-            screenRow.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-            screenRow.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
-            screenRow.topAnchor.constraint(equalTo: morePanel.topAnchor, constant: 6),
-            screenRow.heightAnchor.constraint(equalToConstant: 30)
+            screenRow.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 10),
+            screenRow.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -10),
+            screenRow.topAnchor.constraint(equalTo: morePanel.topAnchor, constant: 8),
+            screenRow.heightAnchor.constraint(equalToConstant: 39)
         ])
         prev = screenRow
 
@@ -881,7 +800,7 @@ class ViewController: UIViewController {
         let volumeLabel = UILabel()
         volumeLabel.text = "音量"
         volumeLabel.textColor = .lightGray
-        volumeLabel.font = .systemFont(ofSize: 12)
+        volumeLabel.font = .systemFont(ofSize: 16)
         volumeLabel.translatesAutoresizingMaskIntoConstraints = false
         morePanel.addSubview(volumeLabel)
         volumeMinusButton = makeStepButton("−")
@@ -893,22 +812,22 @@ class ViewController: UIViewController {
         volumePlusButton.addTarget(self, action: #selector(moreTapped(_:)), for: .touchUpInside)
         morePanel.addSubview(volumePlusButton)
         NSLayoutConstraint.activate([
-            volumeMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-            volumeMinusButton.topAnchor.constraint(equalTo: prev!.bottomAnchor, constant: 8),
-            volumeMinusButton.widthAnchor.constraint(equalToConstant: 28),
-            volumeMinusButton.heightAnchor.constraint(equalToConstant: 28),
+            volumeMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 10),
+            volumeMinusButton.topAnchor.constraint(equalTo: prev!.bottomAnchor, constant: 10),
+            volumeMinusButton.widthAnchor.constraint(equalToConstant: 36),
+            volumeMinusButton.heightAnchor.constraint(equalToConstant: 36),
             volumeLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
             volumeLabel.centerYAnchor.constraint(equalTo: volumeMinusButton.centerYAnchor),
-            volumePlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            volumePlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -10),
             volumePlusButton.centerYAnchor.constraint(equalTo: volumeMinusButton.centerYAnchor),
-            volumePlusButton.widthAnchor.constraint(equalToConstant: 28),
-            volumePlusButton.heightAnchor.constraint(equalToConstant: 28)
+            volumePlusButton.widthAnchor.constraint(equalToConstant: 36),
+            volumePlusButton.heightAnchor.constraint(equalToConstant: 36)
         ])
         prev = volumeMinusButton
 
         // 滚轮速度行
         scrollSpeedLabel.textColor = .lightGray
-        scrollSpeedLabel.font = .systemFont(ofSize: 12)
+        scrollSpeedLabel.font = .systemFont(ofSize: 16)
         scrollSpeedLabel.translatesAutoresizingMaskIntoConstraints = false
         morePanel.addSubview(scrollSpeedLabel)
         speedMinusButton = makeStepButton("−")
@@ -921,22 +840,22 @@ class ViewController: UIViewController {
         morePanel.addSubview(speedPlusButton)
         updateScrollSpeedLabel()
         NSLayoutConstraint.activate([
-            speedMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-            speedMinusButton.topAnchor.constraint(equalTo: prev!.bottomAnchor, constant: 8),
-            speedMinusButton.widthAnchor.constraint(equalToConstant: 28),
-            speedMinusButton.heightAnchor.constraint(equalToConstant: 28),
+            speedMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 10),
+            speedMinusButton.topAnchor.constraint(equalTo: prev!.bottomAnchor, constant: 10),
+            speedMinusButton.widthAnchor.constraint(equalToConstant: 36),
+            speedMinusButton.heightAnchor.constraint(equalToConstant: 36),
             scrollSpeedLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
             scrollSpeedLabel.centerYAnchor.constraint(equalTo: speedMinusButton.centerYAnchor),
-            speedPlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            speedPlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -10),
             speedPlusButton.centerYAnchor.constraint(equalTo: speedMinusButton.centerYAnchor),
-            speedPlusButton.widthAnchor.constraint(equalToConstant: 28),
-            speedPlusButton.heightAnchor.constraint(equalToConstant: 28)
+            speedPlusButton.widthAnchor.constraint(equalToConstant: 36),
+            speedPlusButton.heightAnchor.constraint(equalToConstant: 36)
         ])
         prev = speedMinusButton
 
         // 摇杆速度行
         joystickSpeedLabel.textColor = .lightGray
-        joystickSpeedLabel.font = .systemFont(ofSize: 12)
+        joystickSpeedLabel.font = .systemFont(ofSize: 16)
         joystickSpeedLabel.translatesAutoresizingMaskIntoConstraints = false
         morePanel.addSubview(joystickSpeedLabel)
         joystickMinusButton = makeStepButton("−")
@@ -949,23 +868,25 @@ class ViewController: UIViewController {
         morePanel.addSubview(joystickPlusButton)
         updateJoystickSpeedLabel()
         NSLayoutConstraint.activate([
-            joystickMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 8),
-            joystickMinusButton.topAnchor.constraint(equalTo: prev!.bottomAnchor, constant: 8),
-            joystickMinusButton.widthAnchor.constraint(equalToConstant: 28),
-            joystickMinusButton.heightAnchor.constraint(equalToConstant: 28),
+            joystickMinusButton.leadingAnchor.constraint(equalTo: morePanel.leadingAnchor, constant: 10),
+            joystickMinusButton.topAnchor.constraint(equalTo: prev!.bottomAnchor, constant: 10),
+            joystickMinusButton.widthAnchor.constraint(equalToConstant: 36),
+            joystickMinusButton.heightAnchor.constraint(equalToConstant: 36),
             joystickSpeedLabel.centerXAnchor.constraint(equalTo: morePanel.centerXAnchor),
             joystickSpeedLabel.centerYAnchor.constraint(equalTo: joystickMinusButton.centerYAnchor),
-            joystickPlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -8),
+            joystickPlusButton.trailingAnchor.constraint(equalTo: morePanel.trailingAnchor, constant: -10),
             joystickPlusButton.centerYAnchor.constraint(equalTo: joystickMinusButton.centerYAnchor),
-            joystickPlusButton.widthAnchor.constraint(equalToConstant: 28),
-            joystickPlusButton.heightAnchor.constraint(equalToConstant: 28)
+            joystickPlusButton.widthAnchor.constraint(equalToConstant: 36),
+            joystickPlusButton.heightAnchor.constraint(equalToConstant: 36)
         ])
 
+        // 整体放大 30%：200×154 → 260×200；向右移动，右边缘与「更多」按钮右边缘对齐
+        // （buttonStack 为 fillEqually，最后一个「更多」按钮的右边缘 == buttonStack 右边缘）
         NSLayoutConstraint.activate([
-            morePanel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            morePanel.trailingAnchor.constraint(equalTo: buttonStack.trailingAnchor),
             morePanel.bottomAnchor.constraint(equalTo: buttonStack.topAnchor, constant: -8),
-            morePanel.widthAnchor.constraint(equalToConstant: 200),
-            morePanel.heightAnchor.constraint(equalToConstant: 154)
+            morePanel.widthAnchor.constraint(equalToConstant: 260),
+            morePanel.heightAnchor.constraint(equalToConstant: 200)
         ])
     }
 
@@ -1092,11 +1013,11 @@ class ViewController: UIViewController {
         let b = UIButton(type: .system)
         b.setTitle(title, for: .normal)
         b.setTitleColor(theme, for: .normal)
-        b.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
+        b.titleLabel?.font = .systemFont(ofSize: 21, weight: .medium)
         b.backgroundColor = theme.withAlphaComponent(0.08)
         b.layer.borderWidth = 1
         b.layer.borderColor = theme.cgColor
-        b.layer.cornerRadius = 6
+        b.layer.cornerRadius = 8
         b.translatesAutoresizingMaskIntoConstraints = false
         return b
     }
